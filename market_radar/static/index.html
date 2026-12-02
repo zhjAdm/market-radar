@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Market Radar · 行情与估值雷达</title>
+  <link rel="stylesheet" href="/static/app.css?v=5">
+</head>
+<body>
+  <div id="toast" class="toast" hidden></div>
+
+  <main id="login-view" class="login-wrap" hidden>
+    <section class="card login-card">
+      <h1>Market Radar</h1>
+      <p class="muted">行情与估值 Bark 推送管理台</p>
+      <form id="login-form">
+        <label for="login-password">管理密码</label>
+        <input id="login-password" type="password" placeholder="输入 ADMIN_PASSWORD" autocomplete="current-password" required>
+        <button type="submit" class="btn primary full">登录</button>
+      </form>
+    </section>
+  </main>
+
+  <div id="app-view" class="shell" hidden>
+    <header class="topbar">
+      <div>
+        <h1>Market Radar</h1>
+        <p id="status-line" class="muted">正在加载…</p>
+      </div>
+      <div class="top-actions">
+        <button id="btn-refresh" class="btn primary" type="button">刷新行情</button>
+        <button id="btn-digest" class="btn" type="button">发简报</button>
+        <button id="btn-logout" class="btn ghost" type="button" hidden>退出</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="watchlist" type="button">自选标的</button>
+      <button class="tab" data-tab="settings" type="button">Bark 与推送</button>
+      <button class="tab" data-tab="history" type="button">推送历史</button>
+    </nav>
+
+    <section id="tab-watchlist" class="tab-panel">
+      <div class="card">
+        <div class="section-head">
+          <h2>常用标的一键添加</h2>
+          <button id="btn-new-item" class="btn primary" type="button">+ 自定义标的</button>
+        </div>
+        <div id="preset-chips" class="chips"></div>
+      </div>
+
+      <div id="items-list" class="grid"></div>
+    </section>
+
+    <section id="tab-settings" class="tab-panel" hidden>
+      <form id="settings-form" class="card form-stack">
+        <h2>iPhone Bark 推送设置</h2>
+        <label>
+          Bark 推送地址（含设备 Key）
+          <input id="set-bark-url" type="url" placeholder="https://api.day.app/你的设备Key 或自建地址">
+        </label>
+        <div class="row-2">
+          <label>
+            通知铃声
+            <select id="set-bark-sound">
+              <option value="minuet">minuet（清脆）</option>
+              <option value="bell">bell（铃声）</option>
+              <option value="glass">glass（玻璃）</option>
+              <option value="anticipate">anticipate（轻快）</option>
+              <option value="silence">silence（静音）</option>
+            </select>
+          </label>
+          <label>
+            轮询间隔（秒）
+            <input id="set-poll-interval" type="number" min="15" max="3600" value="60">
+          </label>
+        </div>
+        <label>
+          每日简报时间（北京时间，逗号分隔，如 08:00,15:10）
+          <input id="set-digest-times" type="text" placeholder="08:00,15:10">
+        </label>
+        <label class="check">
+          <input id="set-digest-enabled" type="checkbox">
+          开启定时每日简报
+        </label>
+        <label class="check">
+          <input id="set-respect-hours" type="checkbox">
+          仅在各市场交易时段自动轮询（省流且不误报）
+        </label>
+        <div class="actions">
+          <button type="submit" class="btn primary">保存设置</button>
+          <button id="btn-test-bark" type="button" class="btn">发送测试推送</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="tab-history" class="tab-panel" hidden>
+      <div class="card">
+        <div class="section-head">
+          <h2>最近推送记录</h2>
+          <span class="muted">最多保留 500 条</span>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="item-modal" class="modal">
+    <form id="item-form" class="form-stack">
+      <div class="section-head">
+        <h2 id="modal-title">新增自选标的</h2>
+        <button id="btn-close-modal" type="button" class="btn ghost">关闭</button>
+      </div>
+      <input id="item-id" type="hidden">
+      <div class="row-2">
+        <label>
+          市场
+          <select id="item-market" required>
+            <option value="cn">A股 / 场内ETF</option>
+            <option value="hk">港股</option>
+            <option value="us">美股 / 美股ETF</option>
+            <option value="commodity">黄金 / 大宗商品</option>
+            <option value="fx">外汇汇率</option>
+          </select>
+        </label>
+        <label>
+          标的代码
+          <input id="item-symbol" type="text" placeholder="如 510300 / QQQ / GC=F / CNH=X" required>
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          显示名称（可留空自动抓取）
+          <input id="item-name" type="text" placeholder="例如 沪深300ETF">
+        </label>
+        <label>
+          冷却时间（分钟）
+          <input id="item-cooldown" type="number" min="1" value="120">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          高于此价提醒（止盈/突破）
+          <input id="item-price-above" type="number" step="any" placeholder="留空不启用">
+        </label>
+        <label>
+          低于此价提醒（抄底/支撑）
+          <input id="item-price-below" type="number" step="any" placeholder="留空不启用">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          单日涨幅 ≥（%）
+          <input id="item-chg-above" type="number" step="any" placeholder="例如 2.5">
+        </label>
+        <label>
+          单日跌幅 ≤（%）
+          <input id="item-chg-below" type="number" step="any" placeholder="例如 -2.0">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          网格基准价
+          <input id="item-grid-base" type="number" step="any" placeholder="留空不启用">
+        </label>
+        <label>
+          网格步长（%）
+          <input id="item-grid-step" type="number" step="any" placeholder="例如 3">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          低估分位线 ≤（%，近5年）
+          <input id="item-val-low" type="number" step="any" placeholder="例如 20">
+        </label>
+        <label>
+          高估分位线 ≥（%，近5年）
+          <input id="item-val-high" type="number" step="any" placeholder="例如 80">
+        </label>
+      </div>
+      <label class="check">
+        <input id="item-enabled" type="checkbox" checked>
+        启用监控
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn primary">保存标的</button>
+        <button id="btn-delete-item" type="button" class="btn danger" hidden>删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="strategy-modal" class="modal wide">
+    <div class="form-stack">
+      <div class="section-head">
+        <h2 id="strategy-title">策略规则与回测</h2>
+        <button id="btn-close-strategy" type="button" class="btn ghost">关闭</button>
+      </div>
+
+      <div>
+        <div class="sub-head">已配置的策略</div>
+        <div id="strategy-rules" class="rule-list"></div>
+      </div>
+
+      <form id="strategy-form" class="form-stack strategy-form">
+        <div class="sub-head" id="strategy-form-title">添加策略</div>
+        <input id="rule-id" type="hidden">
+        <label>
+          策略模板
+          <select id="rule-template"></select>
+        </label>
+        <p id="rule-desc" class="muted"></p>
+        <div id="rule-params" class="param-grid"></div>
+        <div class="row-2">
+          <label>
+            冷却时间（分钟）
+            <input id="rule-cooldown" type="number" min="1" value="240">
+          </label>
+          <label>
+            回测单边手续费（%）
+            <input id="rule-fee" type="number" min="0" max="1" step="0.01" value="0.05">
+          </label>
+        </div>
+        <label class="check">
+          <input id="rule-enabled" type="checkbox" checked>
+          启用该策略推送
+        </label>
+        <div class="actions">
+          <button type="submit" class="btn primary">保存策略</button>
+          <button id="btn-backtest" type="button" class="btn">回测一下</button>
+          <button id="btn-rule-reset" type="button" class="btn ghost" hidden>取消编辑</button>
+        </div>
+      </form>
+
+      <div id="backtest-result" class="backtest" hidden></div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=6"></script>
+</body>
+</html>

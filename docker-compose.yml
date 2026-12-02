@@ -1,0 +1,28 @@
+services:
+  market-radar:
+    image: ${IMAGE:-market-radar:local}
+    build: .
+    container_name: market-radar
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8088}:8088"
+    environment:
+      - DATA_DIR=/app/data
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - BARK_URL=${BARK_URL:-}
+      - POLL_INTERVAL_SECONDS=${POLL_INTERVAL_SECONDS:-60}
+      - TZ_OFFSET_HOURS=${TZ_OFFSET_HOURS:-8}
+    volumes:
+      - ./data:/app/data
+
+  # 可选：自建 iPhone Bark 推送服务端
+  # 启动方式：docker compose --profile bark up -d
+  bark-server:
+    image: finab/bark-server:latest
+    container_name: bark-server
+    profiles: ["bark"]
+    restart: unless-stopped
+    ports:
+      - "${BARK_PORT:-8089}:8080"
+    volumes:
+      - ./bark-data:/data

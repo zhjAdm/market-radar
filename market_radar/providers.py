@@ -1,0 +1,432 @@
+"""Lightweight HTTP market data providers (EastMoney + Yahoo Finance).
+
+Two kinds of data are fetched:
+- ``fetch_quote``: a cheap real-time snapshot (price, change %, PE/PB for A-shares).
+- ``fetch_bars``: daily OHLCV history used by indicators, strategies, and backtests.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import re
+
+import httpx
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+EM_HEADERS = {"User-Agent": USER_AGENT, "Referer": "https://quote.eastmoney.com/"}
+CN_TZ = timezone(timedelta(hours=8))
+
+MARKETS = {
+    "cn": "A股 / 场内ETF",
+    "hk": "港股",
+    "us": "美股 / 美股ETF",
+    "commodity": "黄金 / 大宗商品",
+    "fx": "外汇汇率",
+}
+
+PRESETS = [
+    {"symbol": "510300", "market": "cn", "name": "沪深300ETF", "val_low_pct": 20, "val_high_pct": 80},
+    {"symbol": "512890", "market": "cn", "name": "红利低波ETF", "val_low_pct": 25, "val_high_pct": 85},
+    {"symbol": "513100", "market": "cn", "name": "纳指ETF", "val_low_pct": 20, "val_high_pct": 85},
+    {"symbol": "518880", "market": "cn", "name": "黄金ETF", "change_pct_below": -1.5, "change_pct_above": 1.5},
+    {"symbol": "QQQ", "market": "us", "name": "纳斯达克100 (QQQ)", "val_low_pct": 20, "val_high_pct": 85},
+    {"symbol": "SPY", "market": "us", "name": "标普500 (SPY)", "val_low_pct": 20, "val_high_pct": 85},
+    {"symbol": "3033.HK", "market": "hk", "name": "恒生科技ETF", "val_low_pct": 20, "val_high_pct": 80},
+    {"symbol": "GC=F", "market": "commodity", "name": "COMEX 国际黄金", "change_pct_below": -1.5, "change_pct_above": 1.5},
+    {"symbol": "CNH=X", "market": "fx", "name": "美元/离岸人民币", "price_below": 7.10, "price_above": 7.35},
+]
+
+
+@dataclass
+class Quote:
+    symbol: str
+    market: str
+    name: str
+    price: float
+    change_pct: float
+    currency: str = ""
+    pe: float | None = None
+    pb: float | None = None
+    percentile: float | None = None  # 0..100, filled from cached daily history by the engine
+    date: str | None = None  # exchange-local trade date "YYYY-MM-DD"
+
+
+@dataclass
+class Bar:
+    date: str  # "YYYY-MM-DD"
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+
+
+def compute_percentile(current: float, history: list[float]) -> float | None:
+    valid = [v for v in history if isinstance(v, (int, float)) and v > 0]
+    if len(valid) < 10 or current <= 0:
+        return None
+    below = sum(1 for v in valid if v <= current)
+    return round(below / len(valid) * 100.0, 1)
+
+
+def to_eastmoney_secid(symbol: str) -> str:
+    raw = symbol.strip().upper()
+    if re.fullmatch(r"[01]\.[A-Z0-9]+", raw):
+        return raw
+    if raw.startswith("SH"):
+        return f"1.{raw[2:].lstrip('.')}"
+    if raw.startswith("SZ"):
+        return f"0.{raw[2:].lstrip('.')}"
+    code = raw.split(".")[0]
+    if code.startswith(("5", "6", "9")):
+        return f"1.{code}"
+    return f"0.{code}"
+
+
+def to_yahoo_symbol(symbol: str, market: str) -> str:
+    raw = symbol.strip().upper()
+    if market == "hk" and raw.isdigit():
+        return f"{raw.zfill(4)}.HK"
+    return raw
+
+
+def _yahoo_range(days: int) -> str:
+    if days <= 5:
+        return "5d"
+    if days <= 30:
+        return "1mo"
+    if days <= 90:
+        return "3mo"
+    if days <= 180:
+        return "6mo"
+    if days <= 365:
+        return "1y"
+    if days <= 730:
+        return "2y"
+    if days <= 1830:
+        return "5y"
+    return "10y"
+
+
+# --- A-share / exchange ETF (EastMoney) ---
+
+
+async def fetch_cn_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
+    secid = to_eastmoney_secid(symbol)
+    resp = await client.get(
+        "https://push2.eastmoney.com/api/qt/stock/get",
+        params={"secid": secid, "fields": "f43,f57,f58,f59,f60,f86,f162,f167,f170"},
+        headers=EM_HEADERS,
+    )
+    resp.raise_for_status()
+    data = (resp.json() or {}).get("data")
+    if not isinstance(data, dict) or data.get("f43") in (None, "-"):
+        raise ValueError(f"未找到 A 股/ETF 标的: {symbol}")
+
+    decimals = int(data.get("f59") or 2)
+    scale = 10**decimals
+    price = float(data["f43"]) / scale
+    change_raw = data.get("f170")
+    if change_raw not in (None, "-"):
+        change_pct = round(float(change_raw) / 100.0, 2)
+    else:
+        prev = float(data.get("f60") or 0) / scale
+        change_pct = round((price - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+
+    def _ratio(key: str) -> float | None:
+        raw = data.get(key)
+        if raw in (None, "-"):
+            return None
+        val = float(raw) / 100.0
+        return round(val, 2) if val > 0 else None
+
+    trade_date = None
+    ts = data.get("f86")
+    if isinstance(ts, (int, float)) and ts > 0:
+        trade_date = datetime.fromtimestamp(ts, CN_TZ).date().isoformat()
+
+    return Quote(
+        symbol=symbol,
+        market="cn",
+        name=str(data.get("f58") or symbol),
+        price=round(price, decimals),
+        change_pct=change_pct,
+        currency="CNY",
+        pe=_ratio("f162"),
+        pb=_ratio("f167"),
+        date=trade_date,
+    )
+
+
+async def fetch_cn_bars(client: httpx.AsyncClient, symbol: str, days: int = 1300) -> list[Bar]:
+    resp = await client.get(
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+        params={
+            "secid": to_eastmoney_secid(symbol),
+            "fields1": "f1",
+            "fields2": "f51,f52,f53,f54,f55,f56",  # date, open, close, high, low, volume
+            "klt": "101",  # daily
+            "fqt": "1",  # forward-adjusted
+            "lmt": str(max(1, int(days))),
+            "end": "20500101",
+        },
+        headers=EM_HEADERS,
+    )
+    resp.raise_for_status()
+    klines = ((resp.json() or {}).get("data") or {}).get("klines") or []
+    bars: list[Bar] = []
+    for row in klines:
+        parts = str(row).split(",")
+        if len(parts) < 5:
+            continue
+        try:
+            bars.append(
+                Bar(
+                    date=parts[0],
+                    open=float(parts[1]),
+                    close=float(parts[2]),
+                    high=float(parts[3]),
+                    low=float(parts[4]),
+                    volume=float(parts[5]) if len(parts) > 5 and parts[5] not in ("", "-") else 0.0,
+                )
+            )
+        except ValueError:
+            continue
+    return bars
+
+
+# --- HK / US / commodities / FX (Yahoo Finance) ---
+
+
+async def _yahoo_chart(client: httpx.AsyncClient, symbol: str, market: str, rng: str) -> dict:
+    ysym = to_yahoo_symbol(symbol, market)
+    resp = await client.get(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{ysym}",
+        params={"range": rng, "interval": "1d"},
+        headers={"User-Agent": USER_AGENT},
+    )
+    resp.raise_for_status()
+    results = ((resp.json() or {}).get("chart") or {}).get("result") or []
+    if not results:
+        raise ValueError(f"未找到海外标的: {symbol}")
+    return results[0]
+
+
+def _yahoo_bars(item: dict) -> list[Bar]:
+    meta = item.get("meta") or {}
+    offset = int(meta.get("gmtoffset") or 0)
+    stamps = item.get("timestamp") or []
+    q = ((item.get("indicators") or {}).get("quote") or [{}])[0]
+    opens, highs, lows, closes, vols = (q.get(k) or [] for k in ("open", "high", "low", "close", "volume"))
+    by_date: dict[str, Bar] = {}
+    for i, ts in enumerate(stamps):
+        c = closes[i] if i < len(closes) else None
+        if c is None:
+            continue
+        o = opens[i] if i < len(opens) and opens[i] is not None else c
+        h = highs[i] if i < len(highs) and highs[i] is not None else max(o, c)
+        lo = lows[i] if i < len(lows) and lows[i] is not None else min(o, c)
+        v = vols[i] if i < len(vols) and vols[i] is not None else 0.0
+        d = datetime.fromtimestamp(ts + offset, timezone.utc).date().isoformat()
+        by_date[d] = Bar(d, float(o), float(h), float(lo), float(c), float(v))
+    return [by_date[d] for d in sorted(by_date)]
+
+
+async def fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Quote:
+    item = await _yahoo_chart(client, symbol, market, "5d")
+    meta = item.get("meta") or {}
+    price = meta.get("regularMarketPrice")
+    if price is None:
+        raise ValueError(f"标的缺少有效价格: {symbol}")
+    price = float(price)
+    bars = _yahoo_bars(item)
+    offset = int(meta.get("gmtoffset") or 0)
+    trade_date = None
+    if meta.get("regularMarketTime"):
+        trade_date = datetime.fromtimestamp(int(meta["regularMarketTime"]) + offset, timezone.utc).date().isoformat()
+
+    prev = meta.get("regularMarketPreviousClose") or meta.get("previousClose")
+    if not prev and bars:
+        earlier = [b for b in bars if trade_date is None or b.date < trade_date]
+        prev = earlier[-1].close if earlier else meta.get("chartPreviousClose")
+    change_pct = round((price - float(prev)) / float(prev) * 100.0, 2) if prev and float(prev) > 0 else 0.0
+
+    return Quote(
+        symbol=symbol,
+        market=market,
+        name=str(meta.get("shortName") or meta.get("longName") or symbol),
+        price=round(price, 4 if market == "fx" else 3),
+        change_pct=change_pct,
+        currency=str(meta.get("currency") or ""),
+        date=trade_date,
+    )
+
+
+async def fetch_yahoo_bars(client: httpx.AsyncClient, symbol: str, market: str, days: int = 1300) -> list[Bar]:
+    # Trading days -> calendar days (~1.45x) for range selection.
+    item = await _yahoo_chart(client, symbol, market, _yahoo_range(int(days * 1.45)))
+    return _yahoo_bars(item)
+
+
+# --- Fallback provider: Tencent Finance (CN / HK / US) ---
+
+
+def to_tencent_symbol(symbol: str, market: str) -> str:
+    raw = symbol.strip().upper()
+    if market == "cn":
+        secid = to_eastmoney_secid(raw)
+        mkt, code = secid.split(".", 1)
+        return ("sh" if mkt == "1" else "sz") + code
+    if market == "hk":
+        code = raw.removesuffix(".HK")
+        return f"hk{code.zfill(5)}" if code.isdigit() else f"hk{code}"
+    if market == "us":
+        return f"us{raw}"
+    raise ValueError(f"腾讯行情暂不支持市场: {market}")
+
+
+def _parse_tencent_date(raw: str) -> str | None:
+    s = raw.strip()
+    m = re.match(r"(\d{4})[-/]?(\d{2})[-/]?(\d{2})", s)
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+
+
+async def _tencent_quote_parts(client: httpx.AsyncClient, tsym: str) -> list[str]:
+    resp = await client.get(f"https://qt.gtimg.cn/q={tsym}", headers={"User-Agent": USER_AGENT})
+    resp.raise_for_status()
+    text = resp.content.decode("gbk", errors="replace")
+    m = re.search(r'"([^"]+)"', text)
+    if not m:
+        raise ValueError(f"腾讯行情未找到标的: {tsym}")
+    parts = m.group(1).split("~")
+    if len(parts) < 33 or not parts[3]:
+        raise ValueError(f"腾讯行情缺少有效价格: {tsym}")
+    return parts
+
+
+async def fetch_tencent_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Quote:
+    tsym = to_tencent_symbol(symbol, market)
+    parts = await _tencent_quote_parts(client, tsym)
+    price = float(parts[3])
+    if price <= 0:
+        raise ValueError(f"标的缺少有效价格: {symbol}")
+    try:
+        change_pct = round(float(parts[32]), 2)
+    except ValueError:
+        prev = float(parts[4]) if parts[4] else 0.0
+        change_pct = round((price - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+
+    pe = pb = None
+    if market == "cn":
+        if len(parts) > 39 and parts[39]:
+            try:
+                v = float(parts[39])
+                if v > 0:
+                    pe = round(v, 2)
+            except ValueError:
+                pass
+        if len(parts) > 46 and parts[46]:
+            try:
+                v = float(parts[46])
+                if v > 0:
+                    pb = round(v, 2)
+            except ValueError:
+                pass
+
+    currency = {"cn": "CNY", "hk": "HKD", "us": "USD"}.get(market, "")
+    return Quote(
+        symbol=symbol,
+        market=market,
+        name=parts[1] or symbol,
+        price=round(price, 3),
+        change_pct=change_pct,
+        currency=currency,
+        pe=pe,
+        pb=pb,
+        date=_parse_tencent_date(parts[30]) if len(parts) > 30 else None,
+    )
+
+
+async def fetch_tencent_bars(client: httpx.AsyncClient, symbol: str, market: str, days: int = 1300) -> list[Bar]:
+    tsym = to_tencent_symbol(symbol, market)
+    kline_sym = tsym
+    if market == "us" and "." not in symbol:
+        parts = await _tencent_quote_parts(client, tsym)
+        if len(parts) > 2 and parts[2]:
+            kline_sym = f"us{parts[2]}"
+
+    by_date: dict[str, Bar] = {}
+    end_date = ""
+    remaining = max(1, int(days))
+    for _ in range(3):
+        if remaining <= 0:
+            break
+        chunk = min(remaining, 640)
+        resp = await client.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+            params={"param": f"{kline_sym},day,,{end_date},{chunk},qfq"},
+            headers={"User-Agent": USER_AGENT},
+        )
+        resp.raise_for_status()
+        node = ((resp.json() or {}).get("data") or {}).get(kline_sym) or {}
+        rows = node.get("qfqday") or node.get("day") or []
+        if not rows:
+            break
+        added = 0
+        for row in rows:
+            if len(row) < 5:
+                continue
+            try:
+                d = str(row[0])
+                if d not in by_date:
+                    added += 1
+                by_date[d] = Bar(
+                    date=d,
+                    open=float(row[1]),
+                    close=float(row[2]),
+                    high=float(row[3]),
+                    low=float(row[4]),
+                    volume=float(row[5]) if len(row) > 5 and row[5] not in ("", "-") else 0.0,
+                )
+            except ValueError:
+                continue
+        if added == 0 or len(rows) < chunk:
+            break
+        remaining -= added
+        first_dt = datetime.strptime(str(rows[0][0]), "%Y-%m-%d").date() - timedelta(days=1)
+        end_date = first_dt.isoformat()
+
+    return [by_date[d] for d in sorted(by_date)]
+
+
+# --- Dispatchers ---
+
+
+async def fetch_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Quote:
+    if market == "cn":
+        try:
+            return await fetch_cn_quote(client, symbol)
+        except httpx.HTTPError:
+            return await fetch_tencent_quote(client, symbol, market)
+    try:
+        return await fetch_yahoo_quote(client, symbol, market)
+    except httpx.HTTPError:
+        if market in ("hk", "us"):
+            return await fetch_tencent_quote(client, symbol, market)
+        raise
+
+
+async def fetch_bars(client: httpx.AsyncClient, symbol: str, market: str, days: int = 1300) -> list[Bar]:
+    if market == "cn":
+        try:
+            return await fetch_cn_bars(client, symbol, days)
+        except httpx.HTTPError:
+            return await fetch_tencent_bars(client, symbol, market, days)
+    try:
+        return await fetch_yahoo_bars(client, symbol, market, days)
+    except httpx.HTTPError:
+        if market in ("hk", "us"):
+            return await fetch_tencent_bars(client, symbol, market, days)
+        raise
