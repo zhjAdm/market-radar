@@ -1,0 +1,19 @@
+# 可选：有域名时使用（k3s 内置 Traefik Ingress Controller）
+# 使用前把 host 改成你的域名，并执行：kubectl apply -f k8s/ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: market-radar
+  namespace: market-radar
+spec:
+  rules:
+    - host: radar.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: market-radar
+                port:
+                  number: 8088

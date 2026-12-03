@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: market-radar-config
+  namespace: market-radar
+data:
+  DATA_DIR: "/app/data"
+  PORT: "8088"
+  POLL_INTERVAL_SECONDS: "60"
+  TZ_OFFSET_HOURS: "8"

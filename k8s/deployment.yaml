@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: market-radar
+  namespace: market-radar
+  labels:
+    app: market-radar
+spec:
+  # SQLite 单文件数据库仅支持单副本，策略用 Recreate 避免新旧 Pod 同时争抢锁
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: market-radar
+  template:
+    metadata:
+      labels:
+        app: market-radar
+    spec:
+      imagePullSecrets:
+        - name: acr-secret
+      containers:
+        - name: market-radar
+          # 部署前替换为你自己的阿里云 ACR 镜像地址
+          image: registry.cn-hangzhou.aliyuncs.com/YOUR_NAMESPACE/market-radar:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8088
+          envFrom:
+            - configMapRef:
+                name: market-radar-config
+            - secretRef:
+                name: market-radar-secret
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: market-radar-data

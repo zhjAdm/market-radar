@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: market-radar
+  namespace: market-radar
+spec:
+  # 没有域名时用 NodePort（通过 http://<服务器IP>:30088 访问）；
+  # 如果配了域名走 Ingress，可以把 type 改成 ClusterIP 并删掉 nodePort
+  type: NodePort
+  selector:
+    app: market-radar
+  ports:
+    - name: http
+      port: 8088
+      targetPort: http
+      nodePort: 30088
