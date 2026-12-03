@@ -17,14 +17,70 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate ACR secrets
+      - name: Validate ACR config and check push scope
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
         run: |
-          for v in ACR_REGISTRY ACR_NAMESPACE; do
-            if [ -z "${!v}" ]; then
-              echo "::error::Missing GitHub Secret: $v"
-              exit 1
-            fi
-          done
+          python3 - <<'PY'
+          import base64, json, os, re, urllib.error, urllib.parse, urllib.request
+
+          reg = os.environ.get("ACR_REGISTRY", "")
+          ns = os.environ.get("ACR_NAMESPACE", "")
+          user = os.environ.get("ACR_USERNAME", "")
+          pwd = os.environ.get("ACR_PASSWORD", "")
+          repo = f"{ns}/market-radar"
+
+          print(f"ACR_REGISTRY  len={len(reg)} has_scheme={'://' in reg} has_slash={'/' in reg} has_space={reg != reg.strip()}")
+          print(f"ACR_NAMESPACE len={len(ns)} has_upper={any(c.isupper() for c in ns)} has_slash={'/' in ns} has_space={ns != ns.strip()}")
+          print(f"ACR_USERNAME  len={len(user)} has_space={user != user.strip()}")
+          print(f"ACR_PASSWORD  len={len(pwd)} has_space={pwd != pwd.strip()}")
+
+          errors = []
+          if not reg or "://" in reg or "/" in reg or reg != reg.strip():
+              errors.append("ACR_REGISTRY 格式异常（应为纯域名，如 registry.cn-hangzhou.aliyuncs.com，不含 https:// 或斜杠/空格）")
+          if not ns or "/" in ns or ns != ns.strip() or any(c.isupper() for c in ns):
+              errors.append("ACR_NAMESPACE 格式异常（应为全小写命名空间名，不含斜杠或空格）")
+          if not user or not pwd:
+              errors.append("ACR_USERNAME 或 ACR_PASSWORD 为空")
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              raise SystemExit(1)
+
+          # Probe Docker Registry v2 auth & push token scope before spending time building
+          try:
+              urllib.request.urlopen(f"https://{reg}/v2/", timeout=10)
+              print("Registry /v2/ returned 200 without auth")
+          except urllib.error.HTTPError as e:
+              auth_hdr = e.headers.get("WWW-Authenticate", "")
+              print(f"Registry /v2/ status={e.code}")
+              realm = re.search(r'realm="([^"]+)"', auth_hdr)
+              service = re.search(r'service="([^"]+)"', auth_hdr)
+              if realm and service:
+                  qs = urllib.parse.urlencode({"service": service.group(1), "scope": f"repository:{repo}:pull,push"})
+                  req = urllib.request.Request(f"{realm.group(1)}?{qs}")
+                  tok = base64.b64encode(f"{user}:{pwd}".encode()).decode()
+                  req.add_header("Authorization", f"Basic {tok}")
+                  try:
+                      with urllib.request.urlopen(req, timeout=10) as r:
+                          data = json.loads(r.read().decode())
+                          jwt = data.get("token") or data.get("access_token") or ""
+                          parts = jwt.split(".")
+                          if len(parts) == 3:
+                              pad = "=" * (-len(parts[1]) % 4)
+                              claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad))
+                              access = claims.get("access") or []
+                              print("Granted token access:", json.dumps(access, ensure_ascii=False))
+                              if not any("push" in (a.get("actions") or []) for a in access):
+                                  print("::error::ACR 登录成功但未授予 push 权限！请确认：1) 命名空间名称正确且已开启自动创建仓库（或手动建好 market-radar 仓库）；2) 账号拥有该命名空间的推送权限。")
+                                  raise SystemExit(1)
+                          else:
+                              print("Token received (opaque format)")
+                  except urllib.error.HTTPError as te:
+                      print(f"::error::ACR 鉴权失败 status={te.code}: {te.read().decode(errors='replace')}")
+                      raise SystemExit(1)
+          PY
 
       - name: Set up QEMU (for arm64)
         uses: docker/setup-qemu-action@v3
@@ -55,6 +111,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
