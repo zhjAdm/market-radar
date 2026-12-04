@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Market Radar · 行情与估值雷达</title>
-  <link rel="stylesheet" href="/static/app.css?v=5">
+  <link rel="stylesheet" href="/static/app.css?v=6">
 </head>
 <body>
   <div id="toast" class="toast" hidden></div>
@@ -36,6 +36,7 @@
 
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="watchlist" type="button">自选标的</button>
+      <button class="tab" data-tab="discover" type="button">机会推荐</button>
       <button class="tab" data-tab="settings" type="button">Bark 与推送</button>
       <button class="tab" data-tab="history" type="button">推送历史</button>
     </nav>
@@ -49,7 +50,37 @@
         <div id="preset-chips" class="chips"></div>
       </div>
 
+      <div id="watchlist-bar" class="watchlist-bar" hidden>
+        <div id="watchlist-summary" class="rec-summary-pills"></div>
+        <label class="sort-control">
+          <span>排序</span>
+          <select id="watchlist-sort">
+            <option value="default">默认顺序</option>
+            <option value="score_desc">推荐分：高 → 低</option>
+            <option value="score_asc">推荐分：低 → 高</option>
+          </select>
+        </label>
+      </div>
+
       <div id="items-list" class="grid"></div>
+    </section>
+
+    <section id="tab-discover" class="tab-panel" hidden>
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>每日机会榜单 · 标的发现</h2>
+            <p id="discover-status" class="muted">基于近5年价格分位、短线超买超卖与趋势动量综合打分（仅供参考）</p>
+          </div>
+          <div class="top-actions">
+            <button id="btn-scan-rec" class="btn primary" type="button">扫描全市场机会</button>
+            <button id="btn-push-rec" class="btn" type="button">推送 Top 5 到 Bark</button>
+          </div>
+        </div>
+        <div id="discover-cats" class="chips"></div>
+      </div>
+
+      <div id="discover-list" class="grid"></div>
     </section>
 
     <section id="tab-settings" class="tab-panel" hidden>
@@ -235,6 +266,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

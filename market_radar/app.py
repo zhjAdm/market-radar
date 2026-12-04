@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
+import json
 from pathlib import Path
 import time
 
@@ -16,6 +17,7 @@ from .backtest import run_backtest
 from .config import Config
 from .engine import RadarEngine
 from .providers import MARKETS, PRESETS, fetch_bars, fetch_quote
+from .recommend import score_item
 from .store import Store
 from .strategies import TEMPLATES, describe_rule, normalize_params, public_templates
 
@@ -127,6 +129,17 @@ def create_app(
         resp.delete_cookie(SESSION_COOKIE)
         return resp
 
+    def _enrich_items(items: list[dict]) -> list[dict]:
+        for it in items:
+            try:
+                snap = json.loads(it.get("last_indicators") or "{}")
+            except ValueError:
+                snap = {}
+            it["recommendation"] = score_item(
+                it.get("last_percentile"), snap, it.get("last_change_pct")
+            )
+        return items
+
     @app.get("/api/state")
     async def get_state(request: Request):
         require_auth(request)
@@ -140,7 +153,7 @@ def create_app(
             "presets": PRESETS,
             "templates": public_templates(),
             "settings": store.get_settings(config.default_bark_url),
-            "items": store.list_items(),
+            "items": _enrich_items(store.list_items()),
             "rules": _rules_public(store.list_rules()),
             "history": store.list_history(80),
         }
@@ -271,11 +284,32 @@ def create_app(
         result = await app.state.engine.run_cycle(force=True)
         return {
             **result,
-            "items": app.state.store.list_items(),
+            "items": _enrich_items(app.state.store.list_items()),
             "rules": _rules_public(app.state.store.list_rules()),
             "history": app.state.store.list_history(80),
             "last_run_at": app.state.engine.last_run_at,
         }
+
+    @app.get("/api/recommendations")
+    async def get_recommendations(request: Request):
+        require_auth(request)
+        return app.state.engine.get_cached_recommendations()
+
+    @app.post("/api/recommendations/scan")
+    async def scan_recommendations(request: Request):
+        require_auth(request)
+        return await app.state.engine.scan_recommendations(force=True)
+
+    @app.post("/api/recommendations/push")
+    async def push_recommendations(request: Request):
+        require_auth(request)
+        body = await request.json() if await request.body() else {}
+        top_n = int(body.get("top_n") or 5)
+        try:
+            entry = await app.state.engine.push_recommendations(top_n=top_n)
+            return {"ok": True, "entry": entry}
+        except Exception as exc:
+            raise HTTPException(400, f"推送推荐失败：{exc}") from None
 
     @app.post("/api/settings")
     async def save_settings(request: Request):

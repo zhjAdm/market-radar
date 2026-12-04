@@ -1,6 +1,9 @@
 const $ = (id) => document.getElementById(id);
 
 let state = { items: [], settings: {}, history: [], markets: {}, presets: [] };
+let discoverState = { scanned_at: 0, categories: {}, universe_size: 0, items: [] };
+let discoverCategory = "all";
+let watchlistSort = "default";
 let toastTimer = null;
 
 function toast(msg, isError = false) {
@@ -56,7 +59,80 @@ function renderPresets() {
   }
 }
 
+function renderRecBox(rec) {
+  if (!rec || rec.score == null) return null;
+  const box = document.createElement("div");
+  box.className = `rec-box ${rec.tone || "neutral"}`;
+  const head = document.createElement("div");
+  head.className = "rec-head";
+  const scoreEl = document.createElement("span");
+  scoreEl.className = "rec-score";
+  scoreEl.textContent = `综合评估 ${rec.score}分 · ${rec.level}`;
+  head.appendChild(scoreEl);
+  box.appendChild(head);
+
+  if (rec.summary) {
+    const sum = document.createElement("div");
+    sum.className = "rec-summary";
+    sum.textContent = rec.summary;
+    box.appendChild(sum);
+  }
+  if (rec.reasons && rec.reasons.length) {
+    const row = document.createElement("div");
+    row.className = "rec-reasons";
+    for (const r of rec.reasons) {
+      const tag = document.createElement("span");
+      tag.className = "rec-reason";
+      tag.textContent = r;
+      row.appendChild(tag);
+    }
+    box.appendChild(row);
+  }
+  return box;
+}
+
+function renderWatchlistBar() {
+  const bar = $("watchlist-bar");
+  const summary = $("watchlist-summary");
+  if (!state.items.length) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  let good = 0, hold = 0, high = 0;
+  for (const it of state.items) {
+    const s = it.recommendation?.score;
+    if (s == null) continue;
+    if (s >= 62) good++;
+    else if (s <= 38) high++;
+    else hold++;
+  }
+  summary.replaceChildren();
+  const pills = [
+    { text: `偏低/重点关注 ${good}`, cls: "rec-pill good" },
+    { text: `中性观望 ${hold}`, cls: "rec-pill" },
+    { text: `偏高/高位警惕 ${high}`, cls: high > 0 ? "rec-pill warn" : "rec-pill" },
+  ];
+  for (const p of pills) {
+    const el = document.createElement("span");
+    el.className = p.cls;
+    el.textContent = p.text;
+    summary.appendChild(el);
+  }
+}
+
+function sortedItems() {
+  const arr = [...state.items];
+  if (watchlistSort === "score_desc") {
+    arr.sort((a, b) => (b.recommendation?.score ?? -1) - (a.recommendation?.score ?? -1));
+  } else if (watchlistSort === "score_asc") {
+    arr.sort((a, b) => (a.recommendation?.score ?? 999) - (b.recommendation?.score ?? 999));
+  }
+  return arr;
+}
+
 function renderItems() {
+  renderWatchlistBar();
   const list = $("items-list");
   list.replaceChildren();
   if (!state.items.length) {
@@ -67,7 +143,7 @@ function renderItems() {
     return;
   }
 
-  for (const item of state.items) {
+  for (const item of sortedItems()) {
     const card = document.createElement("article");
     card.className = item.enabled ? "item-card" : "item-card disabled";
 
@@ -135,6 +211,9 @@ function renderItems() {
       rules.appendChild(span);
     }
     if (tags.length) card.appendChild(rules);
+
+    const recBox = renderRecBox(item.recommendation);
+    if (recBox) card.appendChild(recBox);
 
     const panel = renderIndicatorPanel(item);
     if (panel) card.appendChild(panel);
@@ -226,6 +305,176 @@ function renderHistory() {
   }
 }
 
+function renderDiscover() {
+  const status = $("discover-status");
+  const catsWrap = $("discover-cats");
+  const list = $("discover-list");
+
+  const cats = discoverState.categories || {};
+  catsWrap.replaceChildren();
+  const entries = [["all", "全部"], ...Object.entries(cats)];
+  for (const [key, label] of entries) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip" + (discoverCategory === key ? " active" : "");
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      discoverCategory = key;
+      renderDiscover();
+    });
+    catsWrap.appendChild(btn);
+  }
+
+  if (!discoverState.items || !discoverState.items.length) {
+    status.textContent = `内置 ${discoverState.universe_size || 22} 只主流宽基/红利/行业/跨境/黄金 ETF，点击右侧「扫描全市场机会」开始实时打分（仅供参考）`;
+    list.replaceChildren();
+    const empty = document.createElement("div");
+    empty.className = "card muted";
+    empty.textContent = "尚未扫描机会榜单。点击上方「扫描全市场机会」，系统将自动拉取各标的近5年价格分位与技术指标并按性价比排序。";
+    list.appendChild(empty);
+    return;
+  }
+
+  status.textContent = `共扫描 ${discoverState.items.length} 只标的 · 更新于 ${fmtTime(discoverState.scanned_at)} · 按综合推荐分从高到低排序（仅供参考）`;
+  list.replaceChildren();
+
+  const filtered = discoverCategory === "all"
+    ? discoverState.items
+    : discoverState.items.filter((x) => x.category === discoverCategory);
+
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "card muted";
+    empty.textContent = "该分类下暂无标的。";
+    list.appendChild(empty);
+    return;
+  }
+
+  filtered.forEach((it, idx) => {
+    const card = document.createElement("article");
+    card.className = "item-card";
+
+    const top = document.createElement("div");
+    top.className = "item-top";
+    const left = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "item-title";
+    const rank = document.createElement("span");
+    rank.className = "rank-tag" + (idx < 3 ? " top" : "");
+    rank.textContent = `#${idx + 1}`;
+    title.append(rank, document.createTextNode(it.name || it.symbol));
+    const sub = document.createElement("div");
+    sub.className = "item-sub";
+    sub.textContent = `${it.symbol} · ${it.category_name || it.category} · ${state.markets[it.market] || it.market}`;
+    left.append(title, sub);
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = it.in_watchlist ? "已在自选" : "待关注";
+    top.append(left, badge);
+    card.appendChild(top);
+
+    const priceRow = document.createElement("div");
+    priceRow.className = "price-row";
+    const price = document.createElement("span");
+    price.className = "price";
+    price.textContent = it.price != null ? String(it.price) : "—";
+    const chg = document.createElement("span");
+    const pct = it.change_pct;
+    chg.className = "chg " + (pct > 0 ? "up" : pct < 0 ? "down" : "");
+    chg.textContent = pct != null ? `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%` : "";
+    priceRow.append(price, chg);
+    card.appendChild(priceRow);
+
+    if (it.percentile != null) {
+      const pInfo = document.createElement("div");
+      pInfo.className = "item-sub";
+      pInfo.textContent = `近5年价格分位 ${it.percentile.toFixed(1)}%`;
+      const meter = document.createElement("div");
+      meter.className = "meter";
+      const fill = document.createElement("div");
+      fill.className = "meter-fill" + (it.percentile <= 20 ? " low" : it.percentile >= 80 ? " high" : "");
+      fill.style.width = `${Math.max(3, Math.min(100, it.percentile))}%`;
+      meter.appendChild(fill);
+      card.append(pInfo, meter);
+    }
+
+    const recBox = renderRecBox(it.recommendation);
+    if (recBox) card.appendChild(recBox);
+
+    if (it.error) {
+      const err = document.createElement("div");
+      err.className = "item-err";
+      err.textContent = `抓取失败：${it.error}`;
+      card.appendChild(err);
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "item-foot";
+    const indMeta = document.createElement("span");
+    indMeta.className = "item-sub";
+    const ind = it.indicators || {};
+    const bits = [];
+    if (ind.trend) bits.push(`趋势:${ind.trend}`);
+    if (ind.rsi14 != null) bits.push(`RSI:${ind.rsi14}`);
+    if (ind.boll_pct_b != null) bits.push(`%B:${ind.boll_pct_b}%`);
+    indMeta.textContent = bits.join(" · ") || "—";
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = it.in_watchlist ? "btn sm" : "btn sm primary";
+    addBtn.textContent = it.in_watchlist ? "已在自选" : "+ 加入自选";
+    addBtn.disabled = !!it.in_watchlist;
+    addBtn.addEventListener("click", async () => {
+      addBtn.disabled = true;
+      try {
+        await api("/api/items", {
+          method: "POST",
+          body: JSON.stringify({
+            symbol: it.symbol,
+            market: it.market,
+            name: it.name,
+            val_low_pct: it.val_low_pct ?? 20,
+            val_high_pct: it.val_high_pct ?? 80,
+            enabled: true,
+          }),
+        });
+        it.in_watchlist = true;
+        toast(`已将 ${it.name} 加入自选`);
+        await loadState();
+        renderDiscover();
+      } catch (err) {
+        addBtn.disabled = false;
+        toast(err.message, true);
+      }
+    });
+    foot.append(indMeta, addBtn);
+    card.appendChild(foot);
+    list.appendChild(card);
+  });
+}
+
+async function loadDiscover(forceScan = false) {
+  const btn = $("btn-scan-rec");
+  if (forceScan) {
+    btn.disabled = true;
+    btn.textContent = "扫描中…";
+  }
+  try {
+    discoverState = await api(forceScan ? "/api/recommendations/scan" : "/api/recommendations", {
+      method: forceScan ? "POST" : "GET",
+    });
+    renderDiscover();
+    if (forceScan) toast(`扫描完成，共评估 ${discoverState.items.length} 只标的`);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (forceScan) {
+      btn.disabled = false;
+      btn.textContent = "扫描全市场机会";
+    }
+  }
+}
+
 function renderAll() {
   $("status-line").textContent = `v${state.version || ""} · 共 ${state.items.length} 个标的 · 最近刷新：${fmtTime(state.last_run_at)}`;
   $("btn-logout").hidden = !state.auth_required;
@@ -269,7 +518,33 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.hidden = p.id !== `tab-${target}`;
     });
+    if (target === "discover") {
+      loadDiscover(false);
+    }
   });
+});
+
+$("watchlist-sort").addEventListener("change", (e) => {
+  watchlistSort = e.target.value;
+  renderItems();
+});
+
+$("btn-scan-rec").addEventListener("click", () => loadDiscover(true));
+
+$("btn-push-rec").addEventListener("click", async () => {
+  const btn = $("btn-push-rec");
+  btn.disabled = true;
+  btn.textContent = "推送中…";
+  try {
+    await api("/api/recommendations/push", { method: "POST", body: JSON.stringify({ top_n: 5 }) });
+    toast("今日机会 Top 5 已推送到 Bark");
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "推送 Top 5 到 Bark";
+  }
 });
 
 $("login-form").addEventListener("submit", async (e) => {

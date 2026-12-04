@@ -117,3 +117,26 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Deploy to K8s via SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_PRIVATE_KEY" ]; then
+            echo "::notice::未配置 SSH_HOST 或 SSH_PRIVATE_KEY，跳过自动部署步骤。"
+            exit 0
+          fi
+          USER_NAME="${SSH_USER:-ubuntu}"
+          PORT_NUM="${SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh -i ~/.ssh/deploy_key \
+              -p "$PORT_NUM" \
+              -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=15 \
+              "${USER_NAME}@${SSH_HOST}" \
+              "kubectl -n market-radar rollout restart deploy/market-radar && kubectl -n market-radar rollout status deploy/market-radar --timeout=180s"

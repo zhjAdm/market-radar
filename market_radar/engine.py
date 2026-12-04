@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import re
 import time
 
 import httpx
@@ -12,6 +13,12 @@ from . import indicators
 from .history import HistoryService, merge_live_bar
 from .notifier import BarkNotifier
 from .providers import Quote, compute_percentile, fetch_bars, fetch_quote
+from .recommend import (
+    DISCOVERY_CATEGORIES,
+    DISCOVERY_UNIVERSE,
+    format_recommendations_push,
+    score_item,
+)
 from .strategies import TEMPLATES, live_signals
 
 DIGEST_WINDOW_MINUTES = 15
@@ -54,6 +61,12 @@ _MACD_LABELS = {
     "死叉区·零轴上": "死叉·零轴上(高位回调)",
     "死叉区·零轴下": "死叉·零轴下(弱势偏空)",
 }
+
+
+def _clean_name(name: str) -> str:
+    """Trim redundant spaces around CJK characters (e.g. '全 聚 德' -> '全聚德')."""
+    s = re.sub(r"\s+", " ", str(name or "").strip())
+    return re.sub(r"(?<=[\u4e00-\u9fff])\s+|\s+(?=[\u4e00-\u9fff])", "", s)
 
 
 def _fmt_num(v: float) -> str:
@@ -222,7 +235,11 @@ def plain_summary(quote: Quote, snap: dict | None = None) -> str:
         else:
             advice = "信号偏中性，结合趋势与自身仓位节奏操作。"
 
-    return f"总结：{'，'.join(parts)}；{advice}"
+    lines = ["【结论与建议】"]
+    for p in parts:
+        lines.append(f"• {p}")
+    lines.append(f"• 建议：{advice}")
+    return "\n".join(lines)
 
 
 def evaluate_rules(
@@ -233,21 +250,24 @@ def evaluate_rules(
     Returns (alerts, new_grid_level), where each alert is (rule_key, group, title, body).
     """
     alerts: list[tuple[str, str, str, str]] = []
-    label = item["name"] or quote.name or item["symbol"]
+    label = _clean_name(item["name"] or quote.name or item["symbol"])
     sign = "+" if quote.change_pct >= 0 else ""
-    price_line = f"现价 {quote.price} {quote.currency}（{sign}{quote.change_pct:.2f}%）".strip()
-    summary = price_line
+    currency = f" {quote.currency}" if quote.currency else ""
+    price_line = f"现价 {quote.price}{currency} ({sign}{quote.change_pct:.2f}%)"
+    meta_parts: list[str] = []
     if quote.percentile is not None:
-        summary += f" · 5年分位 {quote.percentile:.1f}%"
+        meta_parts.append(f"5年分位 {quote.percentile:.1f}%")
     if quote.pe is not None:
-        summary += f" · PE {quote.pe:.2f}"
+        meta_parts.append(f"PE {quote.pe:.2f}")
+    meta_parts.append(f"标的 {item['symbol']}")
+    meta_line = " · ".join(meta_parts)
 
     if item["price_above"] is not None and quote.price >= item["price_above"]:
         alerts.append((
             "price_above",
             "价格预警",
             f"📈 {label} 突破目标价 {item['price_above']}",
-            f"{summary}\n标的：{item['symbol']}",
+            f"{price_line}\n{meta_line}",
         ))
 
     if item["price_below"] is not None and quote.price <= item["price_below"]:
@@ -255,7 +275,7 @@ def evaluate_rules(
             "price_below",
             "价格预警",
             f"📉 {label} 跌破目标价 {item['price_below']}",
-            f"{summary}\n标的：{item['symbol']}",
+            f"{price_line}\n{meta_line}",
         ))
 
     if item["change_pct_above"] is not None and quote.change_pct >= item["change_pct_above"]:
@@ -263,7 +283,7 @@ def evaluate_rules(
             "change_pct_above",
             "价格预警",
             f"🚀 {label} 单日大涨 {sign}{quote.change_pct:.2f}%",
-            f"{summary}（阈值 ≥ +{item['change_pct_above']}%）",
+            f"{price_line}\n触发阈值 ≥ +{item['change_pct_above']}% · {meta_line}",
         ))
 
     if item["change_pct_below"] is not None and quote.change_pct <= item["change_pct_below"]:
@@ -271,7 +291,7 @@ def evaluate_rules(
             "change_pct_below",
             "价格预警",
             f"⚠️ {label} 单日大跌 {sign}{quote.change_pct:.2f}%",
-            f"{summary}（阈值 ≤ {item['change_pct_below']}%）",
+            f"{price_line}\n触发阈值 ≤ {item['change_pct_below']}% · {meta_line}",
         ))
 
     new_grid_level: int | None = None
@@ -291,7 +311,7 @@ def evaluate_rules(
                 f"grid_{level}",
                 "网格提醒",
                 f"🎯 {label} 触发{direction}（第 {level:+d} 档）",
-                f"{summary}\n基准价 {item['grid_base']}，步长 {item['grid_step_pct']}%",
+                f"{price_line}\n基准价 {item['grid_base']} · 步长 {item['grid_step_pct']}% · 标的 {item['symbol']}",
             ))
 
     if quote.percentile is not None:
@@ -300,26 +320,26 @@ def evaluate_rules(
                 "val_low_pct",
                 "价格温度",
                 f"🧊 {label} 处于近5年低位（{quote.percentile:.1f}%）",
-                f"{price_line} · 低于近5年{100.0 - quote.percentile:.1f}%的时候（低位线 ≤ {item['val_low_pct']}%）",
+                f"{price_line}\n低于近5年{100.0 - quote.percentile:.1f}%的时候（低位线 ≤ {item['val_low_pct']}%）",
             ))
         if item["val_high_pct"] is not None and quote.percentile >= item["val_high_pct"]:
             alerts.append((
                 "val_high_pct",
                 "价格温度",
                 f"🔥 {label} 处于近5年高位（{quote.percentile:.1f}%）",
-                f"{price_line} · 高于近5年{quote.percentile:.1f}%的时候（高位线 ≥ {item['val_high_pct']}%）",
+                f"{price_line}\n高于近5年{quote.percentile:.1f}%的时候（高位线 ≥ {item['val_high_pct']}%）",
             ))
 
     if alerts:
         summary_text = plain_summary(quote, snap)
         snap_text = snapshot_line(snap) if snap else ""
-        extra_lines = []
+        extra_blocks = []
         if summary_text:
-            extra_lines.append(summary_text)
+            extra_blocks.append(summary_text)
         if snap_text:
-            extra_lines.append(f"--- 技术参考 ---\n{snap_text}")
-        if extra_lines:
-            suffix = "\n" + "\n".join(extra_lines)
+            extra_blocks.append(f"【技术参考】\n{snap_text}")
+        if extra_blocks:
+            suffix = "\n\n" + "\n\n".join(extra_blocks)
             alerts = [
                 (rule_key, group, title, body + suffix)
                 for rule_key, group, title, body in alerts
@@ -336,40 +356,82 @@ def snapshot_line(snap: dict) -> str:
     row1 = []
     if snap.get("trend"):
         row1.append(f"趋势 {snap['trend']}")
-    if snap.get("rsi14") is not None:
-        rsi = snap["rsi14"]
-        row1.append(f"RSI14 {rsi:.1f}({_rsi_tag(rsi)})")
-    if snap.get("macd_state"):
-        macd_txt = _MACD_LABELS.get(snap["macd_state"], snap["macd_state"])
-        row1.append(f"MACD {macd_txt}")
-    if row1:
-        lines.append(" · ".join(row1))
-
-    row2 = []
-    if snap.get("boll_pct_b") is not None:
-        boll = snap["boll_pct_b"]
-        row2.append(f"布林%B {boll:.1f}%({_boll_tag(boll)})")
-    if snap.get("atr_pct") is not None:
-        row2.append(f"日均波幅 {snap['atr_pct']:.2f}%")
-    if snap.get("drawdown_52w") is not None:
-        row2.append(f"距52周高 {snap['drawdown_52w']:.2f}%")
-    if row2:
-        lines.append(" · ".join(row2))
-
-    row3 = []
-    if snap.get("ma20") is not None and snap.get("ma60") is not None:
-        row3.append(f"MA20/60 {_fmt_num(snap['ma20'])}/{_fmt_num(snap['ma60'])}")
-    if snap.get("kdj_j") is not None:
-        kdj_j = snap["kdj_j"]
-        row3.append(f"KDJ·J {kdj_j:.1f}({_kdj_tag(kdj_j)})")
     if snap.get("adx14") is not None:
         adx_val = snap["adx14"]
         adx_str = f"{adx_val:.0f}" if float(adx_val).is_integer() else f"{adx_val:.1f}"
-        row3.append(f"ADX {adx_str}({_adx_tag(adx_val)})")
+        row1.append(f"ADX {adx_str}({_adx_tag(adx_val)})")
+    if row1:
+        lines.append(" · ".join(row1))
+
+    if snap.get("macd_state"):
+        macd_txt = _MACD_LABELS.get(snap["macd_state"], snap["macd_state"])
+        lines.append(f"MACD {macd_txt}")
+
+    row3 = []
+    if snap.get("rsi14") is not None:
+        rsi = snap["rsi14"]
+        row3.append(f"RSI14 {rsi:.1f}({_rsi_tag(rsi)})")
+    if snap.get("kdj_j") is not None:
+        kdj_j = snap["kdj_j"]
+        row3.append(f"KDJ·J {kdj_j:.1f}({_kdj_tag(kdj_j)})")
     if row3:
         lines.append(" · ".join(row3))
 
+    row4 = []
+    if snap.get("boll_pct_b") is not None:
+        boll = snap["boll_pct_b"]
+        row4.append(f"布林%B {boll:.1f}%({_boll_tag(boll)})")
+    if snap.get("atr_pct") is not None:
+        row4.append(f"日均波幅 {snap['atr_pct']:.2f}%")
+    if row4:
+        lines.append(" · ".join(row4))
+
+    row5 = []
+    if snap.get("ma20") is not None and snap.get("ma60") is not None:
+        row5.append(f"MA20/60 {_fmt_num(snap['ma20'])}/{_fmt_num(snap['ma60'])}")
+    if snap.get("drawdown_52w") is not None:
+        row5.append(f"距52周高 {snap['drawdown_52w']:.2f}%")
+    if row5:
+        lines.append(" · ".join(row5))
+
     return "\n".join(lines)
+
+
+def format_digest_body(items: list[dict]) -> str:
+    """Format watchlist digest as mobile-friendly two-line cards separated by blank lines."""
+    blocks: list[str] = []
+    for item in items[:20]:
+        label = _clean_name(item["name"] or item["symbol"])
+        if item["last_price"] is None:
+            blocks.append(f"▪️ {label}  暂无行情")
+            continue
+        pct = item["last_change_pct"] or 0.0
+        sign = "+" if pct >= 0 else ""
+        icon = "🔺" if pct > 0 else "🔻" if pct < 0 else "▪️"
+        try:
+            snap = json.loads(item.get("last_indicators") or "{}")
+        except ValueError:
+            snap = {}
+        rec = score_item(item["last_percentile"], snap, item["last_change_pct"])
+
+        score_tag = f"  {rec['score']}分" if rec.get("score") is not None else ""
+        head = f"{icon} {label}  {item['last_price']} ({sign}{pct:.2f}%){score_tag}"
+
+        meta: list[str] = []
+        if item["last_percentile"] is not None:
+            meta.append(f"分位{item['last_percentile']:.0f}%")
+        if snap.get("trend"):
+            meta.append(snap["trend"])
+        if snap.get("rsi14") is not None:
+            meta.append(f"RSI{snap['rsi14']:.0f}")
+        if rec.get("score") is not None and rec.get("level"):
+            meta.append(rec["level"])
+
+        if meta:
+            blocks.append(f"{head}\n{' · '.join(meta)}")
+        else:
+            blocks.append(head)
+    return "\n\n".join(blocks)
 
 
 def _strategy_start_index(bars: list, created_at: float, tz) -> int:
@@ -396,6 +458,9 @@ class RadarEngine:
         self.task: asyncio.Task | None = None
         self.last_run_at: float = 0.0
         self._lock = asyncio.Lock()
+        self.last_recommendations: list[dict] = []
+        self.last_rec_at: float = 0.0
+        self._rec_lock = asyncio.Lock()
 
     def start(self):
         if self.task is None:
@@ -511,11 +576,13 @@ class RadarEngine:
 
     async def _run_strategies(self, item, label, quote: Quote, bars, snap, settings) -> int:
         count = 0
+        clean_label = _clean_name(label)
         sign = "+" if quote.change_pct >= 0 else ""
-        summary = f"现价 {quote.price} {quote.currency}（{sign}{quote.change_pct:.2f}%）".strip()
+        currency = f" {quote.currency}" if quote.currency else ""
+        price_line = f"现价 {quote.price}{currency} ({sign}{quote.change_pct:.2f}%) · 标的 {item['symbol']}"
         summary_text = plain_summary(quote, snap)
         snap_text = snapshot_line(snap)
-        tech_block = f"--- 技术参考 ---\n{snap_text}" if snap_text else ""
+        tech_block = f"【技术参考】\n{snap_text}" if snap_text else ""
         for rule in self.store.list_rules(item["id"]):
             if not rule["enabled"] or rule["template"] not in TEMPLATES:
                 continue
@@ -531,15 +598,16 @@ class RadarEngine:
                     continue  # already notified for this bar
                 if time.time() - fired_at < rule["cooldown_minutes"] * 60:
                     continue
-                title = f"{sig['emoji']} {label} {tpl.name}·{sig['label']}"
-                body = "\n".join(x for x in (summary, sig["detail"], summary_text, tech_block, f"标的：{item['symbol']}") if x)
+                title = f"{sig['emoji']} {clean_label} {tpl.name}·{sig['label']}"
+                header = f"{price_line}\n触发：{sig['detail']}" if sig.get("detail") else price_line
+                body = "\n\n".join(x for x in (header, summary_text, tech_block) if x)
                 delivered, err_text = await self._deliver(
                     settings, title=title, body=body, group="策略信号", level="timeSensitive"
                 )
                 self.store.mark_rule_fired(rule["id"], sig["key"], sig["date"], sig["label"])
                 self.store.record_history(
                     kind="策略信号", title=title, body=body, delivered=delivered, error=err_text,
-                    item_id=item["id"], symbol=item["symbol"], name=label,
+                    item_id=item["id"], symbol=item["symbol"], name=clean_label,
                 )
                 count += 1
         return count
@@ -574,27 +642,8 @@ class RadarEngine:
         if not items:
             raise ValueError("当前没有已启用的自选标的")
 
-        lines = []
-        for item in items[:20]:
-            label = item["name"] or item["symbol"]
-            if item["last_price"] is None:
-                lines.append(f"• {label}：暂无行情")
-                continue
-            pct = item["last_change_pct"] or 0.0
-            sign = "+" if pct >= 0 else ""
-            extra = f" | 分位{item['last_percentile']:.0f}%" if item["last_percentile"] is not None else ""
-            try:
-                snap = json.loads(item.get("last_indicators") or "{}")
-            except ValueError:
-                snap = {}
-            if snap.get("trend"):
-                extra += f" | {snap['trend']}"
-            if snap.get("rsi14") is not None:
-                extra += f" RSI{snap['rsi14']:.0f}"
-            lines.append(f"• {label}：{item['last_price']}（{sign}{pct:.2f}%{extra}）")
-
         title = f"📊 行情与估值简报 ({datetime.now(self.tz).strftime('%m-%d %H:%M')})"
-        body = "\n".join(lines)
+        body = format_digest_body(items)
         await self.notifier.send(
             bark_url,
             title=title,
@@ -605,3 +654,96 @@ class RadarEngine:
             icon=settings.get("bark_icon", ""),
         )
         return self.store.record_history(kind="每日简报", title=title, body=body, delivered=True)
+
+    def _annotate_in_watchlist(self, rows: list[dict]) -> list[dict]:
+        watch_keys = {
+            (i["symbol"].upper(), i["market"])
+            for i in self.store.list_items()
+        }
+        out = []
+        for r in rows:
+            copy = dict(r)
+            copy["in_watchlist"] = (r["symbol"].upper(), r["market"]) in watch_keys
+            out.append(copy)
+        return out
+
+    def get_cached_recommendations(self) -> dict:
+        return {
+            "scanned_at": self.last_rec_at,
+            "categories": DISCOVERY_CATEGORIES,
+            "universe_size": len(DISCOVERY_UNIVERSE),
+            "items": self._annotate_in_watchlist(self.last_recommendations),
+        }
+
+    async def scan_recommendations(self, force: bool = False) -> dict:
+        async with self._rec_lock:
+            now = time.time()
+            if not force and self.last_recommendations and (now - self.last_rec_at) < 900:
+                return self.get_cached_recommendations()
+
+            sem = asyncio.Semaphore(4)
+
+            async def _eval_one(cand: dict) -> dict:
+                async with sem:
+                    row = {
+                        "symbol": cand["symbol"],
+                        "market": cand["market"],
+                        "name": cand["name"],
+                        "category": cand["category"],
+                        "category_name": DISCOVERY_CATEGORIES.get(cand["category"], cand["category"]),
+                        "val_low_pct": cand.get("val_low_pct", 20),
+                        "val_high_pct": cand.get("val_high_pct", 80),
+                        "price": None,
+                        "change_pct": None,
+                        "currency": "",
+                        "percentile": None,
+                        "indicators": {},
+                        "recommendation": score_item(None, None, None),
+                        "error": "",
+                    }
+                    try:
+                        quote = await self.fetcher(self.client, cand["symbol"], cand["market"])
+                        bars = await self.history.get_bars(cand["symbol"], cand["market"])
+                        eff_bars = merge_live_bar(bars, quote) if bars else []
+                        closes = [b.close for b in eff_bars]
+                        percentile = compute_percentile(quote.price, closes) if closes else None
+                        snap = indicators.snapshot(eff_bars) if eff_bars else {}
+                        row["price"] = quote.price
+                        row["change_pct"] = quote.change_pct
+                        row["currency"] = quote.currency
+                        row["percentile"] = percentile
+                        row["indicators"] = snap
+                        row["recommendation"] = score_item(percentile, snap, quote.change_pct)
+                    except Exception as exc:
+                        row["error"] = str(exc)
+                    return row
+
+            rows = await asyncio.gather(*(_eval_one(c) for c in DISCOVERY_UNIVERSE))
+            rows.sort(
+                key=lambda r: (
+                    r["recommendation"]["score"] is not None,
+                    r["recommendation"]["score"] if r["recommendation"]["score"] is not None else -1,
+                ),
+                reverse=True,
+            )
+            self.last_recommendations = rows
+            self.last_rec_at = time.time()
+            return self.get_cached_recommendations()
+
+    async def push_recommendations(self, top_n: int = 5) -> dict:
+        settings = self.store.get_settings(self.config.default_bark_url)
+        bark_url = settings.get("bark_url", "")
+        if not bark_url:
+            raise ValueError("尚未配置 Bark 推送地址")
+        data = await self.scan_recommendations(force=False)
+        title, body = format_recommendations_push(data["items"], top_n=max(1, min(10, int(top_n))))
+        await self.notifier.send(
+            bark_url,
+            title=title,
+            body=body,
+            group="机会推荐",
+            level="active",
+            sound=settings.get("bark_sound", "minuet"),
+            icon=settings.get("bark_icon", ""),
+        )
+        return self.store.record_history(kind="机会推荐", title=title, body=body, delivered=True)
