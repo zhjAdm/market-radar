@@ -330,7 +330,8 @@ def _pct_zone(bars, p, start=0):
 
 def _pct_detail(bars, p, i):
     pct = _pct_series(bars, p)
-    return f"近{_fmt(float(p['years']))}年价格分位 {_fmt(pct[i], 1)}%（低估线 {_fmt(float(p['low']))}% / 高估线 {_fmt(float(p['high']))}%）"
+    years = _fmt(float(p["years"]))
+    return f"近{years}年价格分位 {_fmt(pct[i], 1)}%（低位线 {_fmt(float(p['low']))}% / 高位线 {_fmt(float(p['high']))}%）"
 
 
 MA_TYPES = [("sma", "简单均线 SMA"), ("ema", "指数均线 EMA")]
@@ -428,7 +429,7 @@ TEMPLATES: dict[str, Template] = {
             _grid, _grid_detail, stateful=True,
         ),
         Template(
-            "percentile_zone", "价格分位区间", "估值温度",
+            "percentile_zone", "价格分位区间", "价格温度",
             "收盘价在近 N 年历史中的分位进入低位区/高位区时提醒（注意：这是价格分位，不是 PE/PB 估值分位）。",
             [
                 Param("years", "回看年数", 5, 1, 10),

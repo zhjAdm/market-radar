@@ -6,7 +6,7 @@ from starlette.testclient import TestClient
 
 from market_radar.app import create_app
 from market_radar.config import Config
-from market_radar.engine import evaluate_rules, is_market_open
+from market_radar.engine import evaluate_rules, is_market_open, snapshot_line
 from market_radar.notifier import BarkNotifier, normalize_bark_url
 from market_radar.providers import (
     Quote,
@@ -164,6 +164,57 @@ def test_market_hours_and_rule_evaluation():
     rules = {a[0] for a in alerts}
     assert {"price_below", "change_pct_below", "grid_-1", "val_low_pct"} == rules
     assert new_level == -1
+
+
+def test_snapshot_line_and_percentile_hint_in_alerts():
+    snap = {
+        "trend": "震荡",
+        "rsi14": 45.5,
+        "macd_state": "死叉区·零轴上",
+        "boll_pct_b": 19.9,
+        "atr_pct": 1.32,
+        "drawdown_52w": -3.06,
+        "ma20": 1.250,
+        "ma60": 1.223,
+        "kdj_j": 1.5,
+        "adx14": 15.0,
+    }
+    text = snapshot_line(snap)
+    assert text == (
+        "趋势 震荡 · RSI14 45.5(中性) · MACD 死叉·零轴上(高位回调)\n"
+        "布林%B 19.9%(近下轨) · 日均波幅 1.32% · 距52周高 -3.06%\n"
+        "MA20/60 1.250/1.223 · KDJ·J 1.5(偏冷) · ADX 15(震荡)"
+    )
+
+    item = {
+        "symbol": "512890",
+        "name": "红利低波ETF",
+        "price_above": None,
+        "price_below": None,
+        "change_pct_above": None,
+        "change_pct_below": None,
+        "grid_base": None,
+        "grid_step_pct": None,
+        "last_grid_level": 0,
+        "val_low_pct": 20.0,
+        "val_high_pct": 85.0,
+    }
+    quote = Quote("512890", "cn", "红利低波ETF", price=1.232, change_pct=-0.48, currency="CNY", percentile=97.9)
+    alerts, _ = evaluate_rules(item, quote, snap=snap)
+    assert len(alerts) == 1
+    rule_key, group, title, body = alerts[0]
+    assert rule_key == "val_high_pct"
+    assert group == "价格温度"
+    assert "处于近5年高位" in title
+    assert "高于近5年97.9%的时候" in body
+    assert "长期处于近5年高位（价格分位97.9%，非PE/PB）" in body
+    assert "短线回调接近下轨（布林%B 19.9%近下轨、KDJ·J 1.5偏冷、MACD高位回调）" in body
+    assert "--- 技术参考 ---" in body
+    assert "布林%B 19.9%(近下轨)" in body
+    assert "日均波幅 1.32%" in body
+    assert "MA20/60 1.250/1.223" in body
+    assert "KDJ·J 1.5(偏冷)" in body
+    assert "ADX 15(震荡)" in body
 
 
 @pytest.mark.asyncio

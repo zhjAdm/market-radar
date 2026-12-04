@@ -48,7 +48,186 @@ def is_market_open(market: str, now_dt: datetime) -> bool:
     return True
 
 
-def evaluate_rules(item: dict, quote: Quote) -> tuple[list[tuple[str, str, str, str]], int | None]:
+_MACD_LABELS = {
+    "金叉区·零轴上": "金叉·零轴上(强势偏多)",
+    "金叉区·零轴下": "金叉·零轴下(水下反弹)",
+    "死叉区·零轴上": "死叉·零轴上(高位回调)",
+    "死叉区·零轴下": "死叉·零轴下(弱势偏空)",
+}
+
+
+def _fmt_num(v: float) -> str:
+    if abs(v) >= 100:
+        return f"{v:.1f}"
+    if abs(v) >= 10:
+        return f"{v:.2f}"
+    return f"{v:.3f}"
+
+
+def _rsi_tag(v: float) -> str:
+    if v <= 30:
+        return "超卖"
+    if v >= 70:
+        return "超买"
+    return "中性"
+
+
+def _boll_tag(v: float) -> str:
+    if v <= 0:
+        return "破下轨"
+    if v <= 25:
+        return "近下轨"
+    if v >= 100:
+        return "破上轨"
+    if v >= 75:
+        return "近上轨"
+    return "通道内"
+
+
+def _kdj_tag(v: float) -> str:
+    if v < 0:
+        return "超卖"
+    if v <= 20:
+        return "偏冷"
+    if v > 100:
+        return "超买"
+    if v >= 80:
+        return "偏热"
+    return "中性"
+
+
+def _adx_tag(v: float) -> str:
+    if v < 20:
+        return "震荡"
+    if v < 25:
+        return "弱趋势"
+    return "强趋势"
+
+
+def plain_summary(quote: Quote, snap: dict | None = None) -> str:
+    """Build a concise beginner-friendly summary with cited indicator evidence."""
+    parts: list[str] = []
+    pct = quote.percentile
+    long_zone = "mid"
+    if pct is not None:
+        if pct >= 80:
+            long_zone = "high"
+            parts.append(f"长期处于近5年高位（价格分位{pct:.1f}%，非PE/PB）")
+        elif pct <= 20:
+            long_zone = "low"
+            parts.append(f"长期处于近5年低位（价格分位{pct:.1f}%，非PE/PB）")
+        else:
+            parts.append(f"长期处于近5年中位（价格分位{pct:.1f}%）")
+
+    short_state = "neutral"
+    if snap:
+        boll = snap.get("boll_pct_b")
+        kdj_j = snap.get("kdj_j")
+        rsi = snap.get("rsi14")
+        macd_state = snap.get("macd_state")
+        trend = snap.get("trend")
+        adx = snap.get("adx14")
+
+        cold_ev: list[str] = []
+        if boll is not None and boll <= 0:
+            cold_ev.append(f"布林%B {boll:.1f}%破下轨")
+        elif boll is not None and boll <= 25:
+            cold_ev.append(f"布林%B {boll:.1f}%近下轨")
+        if kdj_j is not None and kdj_j < 0:
+            cold_ev.append(f"KDJ·J {kdj_j:.1f}超卖")
+        elif kdj_j is not None and kdj_j <= 20:
+            cold_ev.append(f"KDJ·J {kdj_j:.1f}偏冷")
+        if rsi is not None and rsi <= 30:
+            cold_ev.append(f"RSI {rsi:.1f}超卖")
+        if macd_state == "死叉区·零轴上":
+            cold_ev.append("MACD高位回调")
+        elif macd_state == "死叉区·零轴下":
+            cold_ev.append("MACD弱势偏空")
+
+        hot_ev: list[str] = []
+        if boll is not None and boll >= 100:
+            hot_ev.append(f"布林%B {boll:.1f}%破上轨")
+        elif boll is not None and boll >= 75:
+            hot_ev.append(f"布林%B {boll:.1f}%近上轨")
+        if kdj_j is not None and kdj_j > 100:
+            hot_ev.append(f"KDJ·J {kdj_j:.1f}超买")
+        elif kdj_j is not None and kdj_j >= 80:
+            hot_ev.append(f"KDJ·J {kdj_j:.1f}偏热")
+        if rsi is not None and rsi >= 70:
+            hot_ev.append(f"RSI {rsi:.1f}超买")
+        if macd_state == "金叉区·零轴上":
+            hot_ev.append("MACD强势偏多")
+
+        is_cold = (
+            (boll is not None and boll <= 25)
+            or (kdj_j is not None and kdj_j <= 20)
+            or (rsi is not None and rsi <= 30)
+            or macd_state in ("死叉区·零轴上", "死叉区·零轴下")
+        )
+        is_hot = (
+            (boll is not None and boll >= 75)
+            or (kdj_j is not None and kdj_j >= 80)
+            or (rsi is not None and rsi >= 70)
+        )
+
+        if is_cold and not is_hot:
+            short_state = "cold"
+            if (boll is not None and boll <= 0) or (rsi is not None and rsi <= 30) or (kdj_j is not None and kdj_j < 0):
+                label = "短线超卖偏冷"
+            elif boll is not None and boll <= 25:
+                label = "短线回调接近下轨"
+            else:
+                label = "短线偏弱回调"
+            parts.append(f"{label}（{'、'.join(cold_ev[:3])}）")
+        elif is_hot and not is_cold:
+            short_state = "hot"
+            if (boll is not None and boll >= 100) or (rsi is not None and rsi >= 70) or (kdj_j is not None and kdj_j > 100):
+                label = "短线超买偏热"
+            else:
+                label = "短线走强接近上轨"
+            parts.append(f"{label}（{'、'.join(hot_ev[:3])}）")
+        else:
+            ev = []
+            if trend:
+                ev.append(f"趋势{trend}")
+            if rsi is not None:
+                ev.append(f"RSI {rsi:.1f}")
+            if adx is not None:
+                adx_str = f"{adx:.0f}" if float(adx).is_integer() else f"{adx:.1f}"
+                ev.append(f"ADX {adx_str}{_adx_tag(adx)}")
+            if ev:
+                label = "短线偏多运行" if trend == "多头" else "短线偏空运行" if trend == "空头" else "短线震荡中性"
+                parts.append(f"{label}（{'、'.join(ev[:3])}）")
+
+    if not parts:
+        return ""
+
+    if long_zone == "high":
+        if short_state == "cold":
+            advice = "空仓勿重仓追高，持仓留意企稳或分批止盈，建议核对股息率/PE。"
+        elif short_state == "hot":
+            advice = "谨防追高回落，持仓可考虑分批止盈，建议核对股息率/PE。"
+        else:
+            advice = "空仓勿重仓追高，持仓留意趋势变化，建议核对股息率/PE。"
+    elif long_zone == "low":
+        if short_state == "cold":
+            advice = "可关注分批低吸或定投，等待止跌企稳并核对基本面/股息率。"
+        else:
+            advice = "处于历史低位区间，可结合趋势分批布局并核对基本面/股息率。"
+    else:
+        if short_state == "hot":
+            advice = "短线偏热，避免盲目追高，持仓注意止盈保护。"
+        elif short_state == "cold":
+            advice = "短线偏冷回调，关注支撑位企稳信号再行动。"
+        else:
+            advice = "信号偏中性，结合趋势与自身仓位节奏操作。"
+
+    return f"总结：{'，'.join(parts)}；{advice}"
+
+
+def evaluate_rules(
+    item: dict, quote: Quote, snap: dict | None = None
+) -> tuple[list[tuple[str, str, str, str]], int | None]:
     """Evaluate all configured alert rules for an item.
 
     Returns (alerts, new_grid_level), where each alert is (rule_key, group, title, body).
@@ -56,7 +235,8 @@ def evaluate_rules(item: dict, quote: Quote) -> tuple[list[tuple[str, str, str, 
     alerts: list[tuple[str, str, str, str]] = []
     label = item["name"] or quote.name or item["symbol"]
     sign = "+" if quote.change_pct >= 0 else ""
-    summary = f"现价 {quote.price} {quote.currency}（{sign}{quote.change_pct:.2f}%）".strip()
+    price_line = f"现价 {quote.price} {quote.currency}（{sign}{quote.change_pct:.2f}%）".strip()
+    summary = price_line
     if quote.percentile is not None:
         summary += f" · 5年分位 {quote.percentile:.1f}%"
     if quote.pe is not None:
@@ -118,17 +298,32 @@ def evaluate_rules(item: dict, quote: Quote) -> tuple[list[tuple[str, str, str, 
         if item["val_low_pct"] is not None and quote.percentile <= item["val_low_pct"]:
             alerts.append((
                 "val_low_pct",
-                "估值温度",
-                f"🧊 {label} 进入低估区（分位 {quote.percentile:.1f}%）",
-                f"{summary}（低估线 ≤ {item['val_low_pct']}%）",
+                "价格温度",
+                f"🧊 {label} 处于近5年低位（{quote.percentile:.1f}%）",
+                f"{price_line} · 低于近5年{100.0 - quote.percentile:.1f}%的时候（低位线 ≤ {item['val_low_pct']}%）",
             ))
         if item["val_high_pct"] is not None and quote.percentile >= item["val_high_pct"]:
             alerts.append((
                 "val_high_pct",
-                "估值温度",
-                f"🔥 {label} 进入高估区（分位 {quote.percentile:.1f}%）",
-                f"{summary}（高估线 ≥ {item['val_high_pct']}%）",
+                "价格温度",
+                f"🔥 {label} 处于近5年高位（{quote.percentile:.1f}%）",
+                f"{price_line} · 高于近5年{quote.percentile:.1f}%的时候（高位线 ≥ {item['val_high_pct']}%）",
             ))
+
+    if alerts:
+        summary_text = plain_summary(quote, snap)
+        snap_text = snapshot_line(snap) if snap else ""
+        extra_lines = []
+        if summary_text:
+            extra_lines.append(summary_text)
+        if snap_text:
+            extra_lines.append(f"--- 技术参考 ---\n{snap_text}")
+        if extra_lines:
+            suffix = "\n" + "\n".join(extra_lines)
+            alerts = [
+                (rule_key, group, title, body + suffix)
+                for rule_key, group, title, body in alerts
+            ]
 
     return alerts, new_grid_level
 
@@ -136,18 +331,45 @@ def evaluate_rules(item: dict, quote: Quote) -> tuple[list[tuple[str, str, str, 
 def snapshot_line(snap: dict) -> str:
     if not snap:
         return ""
-    bits = []
+    lines = []
+
+    row1 = []
     if snap.get("trend"):
-        bits.append(f"趋势 {snap['trend']}")
+        row1.append(f"趋势 {snap['trend']}")
     if snap.get("rsi14") is not None:
-        bits.append(f"RSI {snap['rsi14']:.0f}")
+        rsi = snap["rsi14"]
+        row1.append(f"RSI14 {rsi:.1f}({_rsi_tag(rsi)})")
     if snap.get("macd_state"):
-        bits.append(f"MACD {snap['macd_state']}")
+        macd_txt = _MACD_LABELS.get(snap["macd_state"], snap["macd_state"])
+        row1.append(f"MACD {macd_txt}")
+    if row1:
+        lines.append(" · ".join(row1))
+
+    row2 = []
+    if snap.get("boll_pct_b") is not None:
+        boll = snap["boll_pct_b"]
+        row2.append(f"布林%B {boll:.1f}%({_boll_tag(boll)})")
     if snap.get("atr_pct") is not None:
-        bits.append(f"ATR {snap['atr_pct']:.2f}%")
+        row2.append(f"日均波幅 {snap['atr_pct']:.2f}%")
     if snap.get("drawdown_52w") is not None:
-        bits.append(f"距52周高 {snap['drawdown_52w']:.1f}%")
-    return " · ".join(bits)
+        row2.append(f"距52周高 {snap['drawdown_52w']:.2f}%")
+    if row2:
+        lines.append(" · ".join(row2))
+
+    row3 = []
+    if snap.get("ma20") is not None and snap.get("ma60") is not None:
+        row3.append(f"MA20/60 {_fmt_num(snap['ma20'])}/{_fmt_num(snap['ma60'])}")
+    if snap.get("kdj_j") is not None:
+        kdj_j = snap["kdj_j"]
+        row3.append(f"KDJ·J {kdj_j:.1f}({_kdj_tag(kdj_j)})")
+    if snap.get("adx14") is not None:
+        adx_val = snap["adx14"]
+        adx_str = f"{adx_val:.0f}" if float(adx_val).is_integer() else f"{adx_val:.1f}"
+        row3.append(f"ADX {adx_str}({_adx_tag(adx_val)})")
+    if row3:
+        lines.append(" · ".join(row3))
+
+    return "\n".join(lines)
 
 
 def _strategy_start_index(bars: list, created_at: float, tz) -> int:
@@ -251,7 +473,7 @@ class RadarEngine:
                 quote.percentile = compute_percentile(quote.price, [b.close for b in bars[-1250:]])
             snap = indicators.snapshot(bars) if bars else {}
 
-            alerts, new_grid_level = evaluate_rules(item, quote)
+            alerts, new_grid_level = evaluate_rules(item, quote, snap=snap)
             self.store.update_quote(
                 item["id"],
                 name=quote.name,
@@ -291,7 +513,9 @@ class RadarEngine:
         count = 0
         sign = "+" if quote.change_pct >= 0 else ""
         summary = f"现价 {quote.price} {quote.currency}（{sign}{quote.change_pct:.2f}%）".strip()
+        summary_text = plain_summary(quote, snap)
         snap_text = snapshot_line(snap)
+        tech_block = f"--- 技术参考 ---\n{snap_text}" if snap_text else ""
         for rule in self.store.list_rules(item["id"]):
             if not rule["enabled"] or rule["template"] not in TEMPLATES:
                 continue
@@ -308,7 +532,7 @@ class RadarEngine:
                 if time.time() - fired_at < rule["cooldown_minutes"] * 60:
                     continue
                 title = f"{sig['emoji']} {label} {tpl.name}·{sig['label']}"
-                body = "\n".join(x for x in (summary, sig["detail"], snap_text, f"标的：{item['symbol']}") if x)
+                body = "\n".join(x for x in (summary, sig["detail"], summary_text, tech_block, f"标的：{item['symbol']}") if x)
                 delivered, err_text = await self._deliver(
                     settings, title=title, body=body, group="策略信号", level="timeSensitive"
                 )
