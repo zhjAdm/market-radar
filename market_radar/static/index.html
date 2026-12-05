@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Market Radar · 行情与估值雷达</title>
-  <link rel="stylesheet" href="/static/app.css?v=6">
+  <link rel="stylesheet" href="/static/app.css?v=8">
 </head>
 <body>
   <div id="toast" class="toast" hidden></div>
@@ -14,8 +14,10 @@
       <h1>Market Radar</h1>
       <p class="muted">行情与估值 Bark 推送管理台</p>
       <form id="login-form">
-        <label for="login-password">管理密码</label>
-        <input id="login-password" type="password" placeholder="输入 ADMIN_PASSWORD" autocomplete="current-password" required>
+        <label for="login-username">用户名</label>
+        <input id="login-username" type="text" value="admin" placeholder="输入用户名（默认 admin）" autocomplete="username" required>
+        <label for="login-password">密码</label>
+        <input id="login-password" type="password" placeholder="输入登录密码" autocomplete="current-password" required>
         <button type="submit" class="btn primary full">登录</button>
       </form>
     </section>
@@ -30,6 +32,7 @@
       <div class="top-actions">
         <button id="btn-refresh" class="btn primary" type="button">刷新行情</button>
         <button id="btn-digest" class="btn" type="button">发简报</button>
+        <button id="btn-password" class="btn ghost" type="button">改密码</button>
         <button id="btn-logout" class="btn ghost" type="button" hidden>退出</button>
       </div>
     </header>
@@ -39,6 +42,7 @@
       <button class="tab" data-tab="discover" type="button">机会推荐</button>
       <button class="tab" data-tab="settings" type="button">Bark 与推送</button>
       <button class="tab" data-tab="history" type="button">推送历史</button>
+      <button id="tab-btn-users" class="tab" data-tab="users" type="button" hidden>用户管理</button>
     </nav>
 
     <section id="tab-watchlist" class="tab-panel">
@@ -102,7 +106,7 @@
             </select>
           </label>
           <label>
-            轮询间隔（秒）
+            轮询间隔（秒，系统全局）
             <input id="set-poll-interval" type="number" min="15" max="3600" value="60">
           </label>
         </div>
@@ -114,10 +118,57 @@
           <input id="set-digest-enabled" type="checkbox">
           开启定时每日简报
         </label>
+        <p id="sys-settings-hint" class="muted" hidden>提示：轮询间隔、市场交易时段与节假日规则为系统全局设置，仅管理员可修改。</p>
         <label class="check">
           <input id="set-respect-hours" type="checkbox">
           仅在各市场交易时段自动轮询（省流且不误报）
         </label>
+        <label class="check">
+          <input id="set-respect-holidays" type="checkbox">
+          节假日休市自动跳过轮询（内置 A股 / 港股 / 美股 节假日日历）
+        </label>
+        <label class="check">
+          <input id="set-skip-digest-holidays" type="checkbox">
+          周末及节假日休市时跳过定时每日简报（仅推送当日开市市场标的）
+        </label>
+
+        <div class="holiday-section">
+          <div class="section-head" style="margin-bottom: 4px;">
+            <div>
+              <div class="sub-head" style="margin-bottom: 2px;">今日各市场开休市状态</div>
+              <p id="holiday-sync-status" class="muted">美股/黄金/外汇按规则自动计算；A股/港股每周自动在线同步。</p>
+            </div>
+            <button id="btn-sync-holidays" type="button" class="btn sm">立即同步节假日</button>
+          </div>
+          <div id="market-status-pills" class="rec-summary-pills"></div>
+
+          <div class="sub-head" style="margin-top: 12px;">自定义休市日（可选）</div>
+          <p class="muted">支持单日（如 <code>2026-10-08</code>）或区间（如 <code>2026-02-15~2026-02-23 春节</code>），逗号或换行分隔，与内置日历合并生效。</p>
+          <div class="row-2">
+            <label>
+              全部市场休市日
+              <textarea id="set-holidays-all" rows="2" placeholder="2026-01-01 元旦"></textarea>
+            </label>
+            <label>
+              A股自定义休市日
+              <textarea id="set-holidays-cn" rows="2" placeholder="2026-10-01~2026-10-07 国庆"></textarea>
+            </label>
+          </div>
+          <div class="row-2">
+            <label>
+              港股自定义休市日
+              <textarea id="set-holidays-hk" rows="2" placeholder="2026-04-07 补假"></textarea>
+            </label>
+            <label>
+              美股自定义休市日
+              <textarea id="set-holidays-us" rows="2" placeholder="2026-11-26 感恩节"></textarea>
+            </label>
+          </div>
+
+          <div class="sub-head" style="margin-top: 12px;">未来 90 天内置/自定义节假日</div>
+          <div id="upcoming-holidays" class="holiday-list"></div>
+        </div>
+
         <div class="actions">
           <button type="submit" class="btn primary">保存设置</button>
           <button id="btn-test-bark" type="button" class="btn">发送测试推送</button>
@@ -132,6 +183,41 @@
           <span class="muted">最多保留 500 条</span>
         </div>
         <div id="history-list" class="history-list"></div>
+      </div>
+    </section>
+
+    <section id="tab-users" class="tab-panel" hidden>
+      <form id="user-create-form" class="card form-stack">
+        <h2>新建用户账号</h2>
+        <p class="muted">每个用户拥有独立的自选标的、预警策略、Bark 推送地址与每日简报，底层行情与日线缓存全局共享。</p>
+        <div class="row-3">
+          <label>
+            用户名
+            <input id="new-user-name" type="text" placeholder="如 alice（2-32位字母/数字）" required>
+          </label>
+          <label>
+            初始密码
+            <input id="new-user-pass" type="password" placeholder="至少 6 位" minlength="6" required>
+          </label>
+          <label>
+            角色
+            <select id="new-user-role">
+              <option value="user">普通用户</option>
+              <option value="admin">管理员</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" class="btn primary">+ 创建用户</button>
+        </div>
+      </form>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>账号列表</h2>
+          <span id="users-count" class="muted"></span>
+        </div>
+        <div id="users-list" class="rule-list"></div>
       </div>
     </section>
   </div>
@@ -266,6 +352,30 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=7"></script>
+  <dialog id="password-modal" class="modal">
+    <form id="password-form" class="form-stack">
+      <div class="section-head">
+        <h2>修改登录密码</h2>
+        <button id="btn-close-password" type="button" class="btn ghost">关闭</button>
+      </div>
+      <label>
+        原密码（未设过密码可留空）
+        <input id="pwd-old" type="password" autocomplete="current-password">
+      </label>
+      <label>
+        新密码（至少 6 位）
+        <input id="pwd-new" type="password" minlength="6" autocomplete="new-password" required>
+      </label>
+      <label>
+        确认新密码
+        <input id="pwd-confirm" type="password" minlength="6" autocomplete="new-password" required>
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn primary">保存新密码</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

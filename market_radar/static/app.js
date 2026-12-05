@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-let state = { items: [], settings: {}, history: [], markets: {}, presets: [] };
+let state = { items: [], settings: {}, history: [], markets: {}, presets: [], current_user: null, users: [] };
 let discoverState = { scanned_at: 0, categories: {}, universe_size: 0, items: [] };
 let discoverCategory = "all";
 let watchlistSort = "default";
@@ -268,12 +268,81 @@ function renderItems() {
 
 function renderSettings() {
   const s = state.settings || {};
+  const isAdmin = state.current_user?.role === "admin";
   $("set-bark-url").value = s.bark_url || "";
   $("set-bark-sound").value = s.bark_sound || "minuet";
   $("set-poll-interval").value = s.poll_interval_seconds || 60;
   $("set-digest-times").value = (s.digest_times || []).join(",");
   $("set-digest-enabled").checked = !!s.digest_enabled;
   $("set-respect-hours").checked = s.respect_market_hours !== false;
+  $("set-respect-holidays").checked = s.respect_holidays !== false;
+  $("set-skip-digest-holidays").checked = s.skip_digest_on_holidays !== false;
+
+  const ch = s.custom_holidays || {};
+  $("set-holidays-all").value = (ch.all || []).join("\n");
+  $("set-holidays-cn").value = (ch.cn || []).join("\n");
+  $("set-holidays-hk").value = (ch.hk || []).join("\n");
+  $("set-holidays-us").value = (ch.us || []).join("\n");
+
+  $("sys-settings-hint").hidden = isAdmin;
+  for (const id of [
+    "set-poll-interval",
+    "set-respect-hours",
+    "set-respect-holidays",
+    "set-holidays-all",
+    "set-holidays-cn",
+    "set-holidays-hk",
+    "set-holidays-us",
+  ]) {
+    $(id).disabled = !isAdmin;
+  }
+  $("btn-sync-holidays").hidden = !isAdmin;
+
+  const syncEl = $("holiday-sync-status");
+  const meta = state.holiday_sync || {};
+  const parts = [];
+  for (const [m, label] of [["cn", "A股"], ["hk", "港股"]]) {
+    const info = meta[m];
+    if (!info) continue;
+    if (info.synced_at) {
+      parts.push(`${label}已缓存 ${info.count} 天（${fmtTime(info.synced_at)}）`);
+    } else if (info.error) {
+      parts.push(`${label}同步失败（使用内置兜底）`);
+    }
+  }
+  syncEl.textContent = parts.length
+    ? `每周自动同步 · ${parts.join(" · ")}`
+    : "美股/黄金/外汇按规则自动计算；A股/港股支持每周自动在线同步（当前使用内置日历）。";
+
+  const statusWrap = $("market-status-pills");
+  statusWrap.replaceChildren();
+  const statusMap = state.market_status || {};
+  for (const [m, label] of Object.entries(state.markets || {})) {
+    const info = statusMap[m];
+    if (!info) continue;
+    const pill = document.createElement("span");
+    pill.className = "rec-pill " + (info.open ? "good" : info.holiday ? "warn" : "");
+    pill.textContent = `${label.split(" / ")[0]}：${info.reason}`;
+    statusWrap.appendChild(pill);
+  }
+
+  const upWrap = $("upcoming-holidays");
+  upWrap.replaceChildren();
+  const upcoming = state.upcoming_holidays || [];
+  if (!upcoming.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted";
+    empty.textContent = "未来 90 天内暂无工作日休市安排。";
+    upWrap.appendChild(empty);
+  } else {
+    for (const h of upcoming) {
+      const tag = document.createElement("span");
+      tag.className = "rule-tag";
+      const mLabel = (state.markets[h.market] || h.market).split(" / ")[0];
+      tag.textContent = `${h.date} · ${mLabel} · ${h.name}`;
+      upWrap.appendChild(tag);
+    }
+  }
 }
 
 function renderHistory() {
@@ -475,13 +544,100 @@ async function loadDiscover(forceScan = false) {
   }
 }
 
+function renderUsers() {
+  const isAdmin = state.current_user?.role === "admin";
+  const tabBtn = $("tab-btn-users");
+  tabBtn.hidden = !isAdmin;
+  if (!isAdmin) {
+    if (!$("tab-users").hidden) {
+      document.querySelector('.tab[data-tab="watchlist"]')?.click();
+    }
+    return;
+  }
+  const users = state.users || [];
+  $("users-count").textContent = `共 ${users.length} 个账号`;
+  const list = $("users-list");
+  list.replaceChildren();
+  for (const u of users) {
+    const row = document.createElement("div");
+    row.className = "rule-row";
+    const main = document.createElement("div");
+    main.className = "rule-main";
+    const name = document.createElement("div");
+    name.className = "rule-name";
+    const isSelf = u.id === state.current_user?.id;
+    name.textContent = `${u.username}${isSelf ? "（当前）" : ""} · ${u.role === "admin" ? "管理员" : "普通用户"} · ${u.enabled ? "已启用" : "已禁用"}`;
+    const meta = document.createElement("div");
+    meta.className = "rule-meta";
+    meta.textContent = `自选 ${u.item_count ?? 0} 个 · ${u.has_bark ? "已配置 Bark" : "未配置 Bark"} · 创建于 ${fmtTime(u.created_at)}`;
+    main.append(name, meta);
+
+    const btns = document.createElement("div");
+    btns.className = "rule-btns";
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "btn sm";
+    resetBtn.textContent = "重置密码";
+    resetBtn.addEventListener("click", async () => {
+      const pwd = window.prompt(`为用户「${u.username}」设置新密码（至少 6 位）：`);
+      if (!pwd) return;
+      try {
+        await api(`/api/users/${u.id}`, { method: "PUT", body: JSON.stringify({ password: pwd }) });
+        toast(`已重置 ${u.username} 的密码`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    btns.appendChild(resetBtn);
+
+    if (!isSelf) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "btn sm";
+      toggleBtn.textContent = u.enabled ? "禁用" : "启用";
+      toggleBtn.addEventListener("click", async () => {
+        try {
+          await api(`/api/users/${u.id}`, { method: "PUT", body: JSON.stringify({ enabled: !u.enabled }) });
+          toast(u.enabled ? `已禁用 ${u.username}` : `已启用 ${u.username}`);
+          await loadState();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn sm danger";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", async () => {
+        if (!window.confirm(`确定删除用户「${u.username}」及其所有自选、策略与推送记录？`)) return;
+        try {
+          await api(`/api/users/${u.id}`, { method: "DELETE" });
+          toast(`已删除用户 ${u.username}`);
+          await loadState();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+      btns.append(toggleBtn, delBtn);
+    }
+
+    row.append(main, btns);
+    list.appendChild(row);
+  }
+}
+
 function renderAll() {
-  $("status-line").textContent = `v${state.version || ""} · 共 ${state.items.length} 个标的 · 最近刷新：${fmtTime(state.last_run_at)}`;
+  const u = state.current_user;
+  const userTag = u ? `${u.username}${u.role === "admin" ? " (管理员)" : ""} · ` : "";
+  $("status-line").textContent = `${userTag}v${state.version || ""} · 共 ${state.items.length} 个标的 · 最近刷新：${fmtTime(state.last_run_at)}`;
   $("btn-logout").hidden = !state.auth_required;
   renderPresets();
   renderItems();
   renderSettings();
   renderHistory();
+  renderUsers();
 }
 
 async function loadState() {
@@ -552,7 +708,10 @@ $("login-form").addEventListener("submit", async (e) => {
   try {
     await api("/api/login", {
       method: "POST",
-      body: JSON.stringify({ password: $("login-password").value }),
+      body: JSON.stringify({
+        username: $("login-username").value.trim() || "admin",
+        password: $("login-password").value,
+      }),
     });
     $("login-password").value = "";
     await loadState();
@@ -564,6 +723,58 @@ $("login-form").addEventListener("submit", async (e) => {
 $("btn-logout").addEventListener("click", async () => {
   await api("/api/logout", { method: "POST" });
   showLogin();
+});
+
+$("btn-password").addEventListener("click", () => {
+  $("pwd-old").value = "";
+  $("pwd-new").value = "";
+  $("pwd-confirm").value = "";
+  $("password-modal").showModal();
+});
+$("btn-close-password").addEventListener("click", () => $("password-modal").close());
+
+$("password-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const newPwd = $("pwd-new").value;
+  if (newPwd !== $("pwd-confirm").value) {
+    toast("两次输入的新密码不一致", true);
+    return;
+  }
+  try {
+    await api("/api/me/password", {
+      method: "POST",
+      body: JSON.stringify({
+        old_password: $("pwd-old").value,
+        new_password: newPwd,
+      }),
+    });
+    $("password-modal").close();
+    toast("登录密码已更新");
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("user-create-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const created = await api("/api/users", {
+      method: "POST",
+      body: JSON.stringify({
+        username: $("new-user-name").value.trim(),
+        password: $("new-user-pass").value,
+        role: $("new-user-role").value,
+      }),
+    });
+    $("new-user-name").value = "";
+    $("new-user-pass").value = "";
+    $("new-user-role").value = "user";
+    toast(`已创建用户 ${created.username}`);
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  }
 });
 
 $("btn-new-item").addEventListener("click", () => openModal({}, true));
@@ -649,6 +860,13 @@ $("btn-digest").addEventListener("click", async () => {
   }
 });
 
+function parseHolidayLines(text) {
+  return String(text || "")
+    .split(/[,，\n;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 $("settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const times = $("set-digest-times").value
@@ -665,12 +883,47 @@ $("settings-form").addEventListener("submit", async (e) => {
         digest_times: times,
         digest_enabled: $("set-digest-enabled").checked,
         respect_market_hours: $("set-respect-hours").checked,
+        respect_holidays: $("set-respect-holidays").checked,
+        skip_digest_on_holidays: $("set-skip-digest-holidays").checked,
+        custom_holidays: {
+          all: parseHolidayLines($("set-holidays-all").value),
+          cn: parseHolidayLines($("set-holidays-cn").value),
+          hk: parseHolidayLines($("set-holidays-hk").value),
+          us: parseHolidayLines($("set-holidays-us").value),
+        },
       }),
     });
-    renderSettings();
-    toast("推送设置已保存");
+    await loadState();
+    toast("推送与节假日设置已保存");
   } catch (err) {
     toast(err.message, true);
+  }
+});
+
+$("btn-sync-holidays").addEventListener("click", async () => {
+  const btn = $("btn-sync-holidays");
+  btn.disabled = true;
+  btn.textContent = "同步中…";
+  try {
+    const res = await api("/api/holidays/sync", { method: "POST" });
+    state.market_status = res.market_status;
+    state.upcoming_holidays = res.upcoming_holidays;
+    state.holiday_sync = res.holiday_sync;
+    renderSettings();
+    const r = res.results || {};
+    const okParts = [];
+    if (r.cn?.ok) okParts.push(`A股 ${r.cn.synced_count} 天`);
+    if (r.hk?.ok) okParts.push(`港股 ${r.hk.synced_count} 天`);
+    if (okParts.length) {
+      toast(`节假日同步完成：${okParts.join("，")}`);
+    } else {
+      toast("在线同步失败，已保留内置日历兜底", true);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即同步节假日";
   }
 });
 

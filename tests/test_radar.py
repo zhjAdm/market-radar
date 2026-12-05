@@ -6,7 +6,12 @@ from starlette.testclient import TestClient
 
 from market_radar.app import create_app
 from market_radar.config import Config
-from market_radar.engine import evaluate_rules, is_market_open, snapshot_line
+from market_radar.engine import (
+    evaluate_rules,
+    format_digest_body,
+    is_market_open,
+    snapshot_line,
+)
 from market_radar.notifier import BarkNotifier, normalize_bark_url
 from market_radar.providers import (
     Quote,
@@ -181,9 +186,11 @@ def test_snapshot_line_and_percentile_hint_in_alerts():
     }
     text = snapshot_line(snap)
     assert text == (
-        "趋势 震荡 · RSI14 45.5(中性) · MACD 死叉·零轴上(高位回调)\n"
-        "布林%B 19.9%(近下轨) · 日均波幅 1.32% · 距52周高 -3.06%\n"
-        "MA20/60 1.250/1.223 · KDJ·J 1.5(偏冷) · ADX 15(震荡)"
+        "趋势 震荡 · ADX 15(震荡)\n"
+        "MACD 死叉·零轴上(高位回调)\n"
+        "RSI14 45.5(中性) · KDJ·J 1.5(偏冷)\n"
+        "布林%B 19.9%(近下轨) · 日均波幅 1.32%\n"
+        "MA20/60 1.250/1.223 · 距52周高 -3.06%"
     )
 
     item = {
@@ -207,14 +214,43 @@ def test_snapshot_line_and_percentile_hint_in_alerts():
     assert group == "价格温度"
     assert "处于近5年高位" in title
     assert "高于近5年97.9%的时候" in body
-    assert "长期处于近5年高位（价格分位97.9%，非PE/PB）" in body
-    assert "短线回调接近下轨（布林%B 19.9%近下轨、KDJ·J 1.5偏冷、MACD高位回调）" in body
-    assert "--- 技术参考 ---" in body
+    assert "【结论与建议】" in body
+    assert "• 长期处于近5年高位（价格分位97.9%，非PE/PB）" in body
+    assert "• 短线回调接近下轨（布林%B 19.9%近下轨、KDJ·J 1.5偏冷、MACD高位回调）" in body
+    assert "【技术参考】" in body
     assert "布林%B 19.9%(近下轨)" in body
     assert "日均波幅 1.32%" in body
     assert "MA20/60 1.250/1.223" in body
     assert "KDJ·J 1.5(偏冷)" in body
     assert "ADX 15(震荡)" in body
+
+
+def test_format_digest_body_mobile_layout():
+    items = [
+        {
+            "symbol": "002186",
+            "name": "全 聚 德",
+            "last_price": 8.17,
+            "last_change_pct": -4.11,
+            "last_percentile": 6.0,
+            "last_indicators": '{"trend": "空头", "rsi14": 40.0}',
+        },
+        {
+            "symbol": "512890",
+            "name": "红利低波ETF",
+            "last_price": 1.245,
+            "last_change_pct": 0.57,
+            "last_percentile": 99.0,
+            "last_indicators": '{"trend": "震荡", "rsi14": 51.4}',
+        },
+    ]
+    body = format_digest_body(items)
+    blocks = body.split("\n\n")
+    assert len(blocks) == 2
+    assert blocks[0].startswith("🔻 全聚德  8.17 (-4.11%)")
+    assert "分位6% · 空头 · RSI40" in blocks[0]
+    assert blocks[1].startswith("🔺 红利低波ETF  1.245 (+0.57%)")
+    assert "分位99% · 震荡 · RSI51" in blocks[1]
 
 
 @pytest.mark.asyncio

@@ -11,8 +11,14 @@ import httpx
 
 from . import indicators
 from .history import HistoryService, merge_live_bar
+from .holidays import (
+    fetch_online_holidays,
+    get_holiday_name,
+    is_trading_day,
+    market_trade_date,
+)
 from .notifier import BarkNotifier
-from .providers import Quote, compute_percentile, fetch_bars, fetch_quote
+from .providers import MARKETS, Quote, compute_percentile, fetch_bars, fetch_quote
 from .recommend import (
     DISCOVERY_CATEGORIES,
     DISCOVERY_UNIVERSE,
@@ -22,10 +28,12 @@ from .recommend import (
 from .strategies import TEMPLATES, live_signals
 
 DIGEST_WINDOW_MINUTES = 15
+HOLIDAY_SYNC_INTERVAL_SECONDS = 7 * 86400
+HOLIDAY_RETRY_COOLDOWN_SECONDS = 6 * 3600
 
 
-def is_market_open(market: str, now_dt: datetime) -> bool:
-    """Return True if the given market is currently in or near active trading hours (Beijing time)."""
+def _in_regular_hours(market: str, now_dt: datetime) -> bool:
+    """Return True if ``now_dt`` (Beijing time) falls in regular weekday trading hours."""
     wd = now_dt.weekday()  # 0=Mon .. 6=Sun
     hhmm = now_dt.hour * 100 + now_dt.minute
     if market == "cn":
@@ -37,7 +45,7 @@ def is_market_open(market: str, now_dt: datetime) -> bool:
             return False
         return (915 <= hhmm <= 1205) or (1255 <= hhmm <= 1610)
     if market == "us":
-        # Covers both daylight and standard time (21:00 - 05:10 Beijing time).
+        # Covers both daylight and standard time (21:00 - 05:15 Beijing time).
         if wd == 5 and hhmm >= 515:
             return False
         if wd == 6:
@@ -53,6 +61,66 @@ def is_market_open(market: str, now_dt: datetime) -> bool:
     if wd == 0 and hhmm < 600:
         return False
     return True
+
+
+def is_market_open(
+    market: str,
+    now_dt: datetime,
+    custom_holidays: dict | None = None,
+    respect_holidays: bool = True,
+    synced_holidays: dict | None = None,
+) -> bool:
+    """Return True if the given market is currently in or near active trading hours (Beijing time)."""
+    if not _in_regular_hours(market, now_dt):
+        return False
+    if respect_holidays:
+        trade_day = market_trade_date(market, now_dt)
+        if get_holiday_name(market, trade_day, custom_holidays, synced_holidays) is not None:
+            return False
+    return True
+
+
+def market_status(
+    market: str,
+    now_dt: datetime,
+    custom_holidays: dict | None = None,
+    respect_holidays: bool = True,
+    synced_holidays: dict | None = None,
+) -> dict:
+    """Return human-readable open/closed status for a market at ``now_dt`` (Beijing time)."""
+    trade_day = market_trade_date(market, now_dt)
+    holiday = (
+        get_holiday_name(market, trade_day, custom_holidays, synced_holidays)
+        if respect_holidays
+        else None
+    )
+    if holiday:
+        return {
+            "open": False,
+            "trade_date": trade_day.isoformat(),
+            "holiday": holiday,
+            "reason": f"节假日休市（{holiday}）",
+        }
+    if trade_day.weekday() >= 5:
+        return {
+            "open": False,
+            "trade_date": trade_day.isoformat(),
+            "holiday": None,
+            "reason": "周末休市",
+        }
+    if _in_regular_hours(market, now_dt):
+        return {
+            "open": True,
+            "trade_date": trade_day.isoformat(),
+            "holiday": None,
+            "reason": "交易中",
+        }
+    return {
+        "open": False,
+        "trade_date": trade_day.isoformat(),
+        "holiday": None,
+        "reason": "非交易时段",
+    }
 
 
 _MACD_LABELS = {
@@ -447,11 +515,20 @@ def _strategy_start_index(bars: list, created_at: float, tz) -> int:
 
 
 class RadarEngine:
-    def __init__(self, store, config, client: httpx.AsyncClient, fetcher=fetch_quote, bars_fetcher=fetch_bars):
+    def __init__(
+        self,
+        store,
+        config,
+        client: httpx.AsyncClient,
+        fetcher=fetch_quote,
+        bars_fetcher=fetch_bars,
+        holiday_fetcher=fetch_online_holidays,
+    ):
         self.store = store
         self.config = config
         self.client = client
         self.fetcher = fetcher
+        self.holiday_fetcher = holiday_fetcher
         self.notifier = BarkNotifier(client)
         self.history = HistoryService(store, client, bars_fetcher=bars_fetcher)
         self.tz = timezone(timedelta(hours=config.timezone_offset_hours))
@@ -461,6 +538,8 @@ class RadarEngine:
         self.last_recommendations: list[dict] = []
         self.last_rec_at: float = 0.0
         self._rec_lock = asyncio.Lock()
+        self._holiday_sync_lock = asyncio.Lock()
+        self._last_holiday_attempt_at: float = 0.0
 
     def start(self):
         if self.task is None:
@@ -478,6 +557,7 @@ class RadarEngine:
     async def _loop(self):
         while True:
             try:
+                await self.maybe_sync_holidays()
                 await self.run_cycle(force=False)
                 await self.check_scheduled_digest()
             except asyncio.CancelledError:
@@ -487,6 +567,49 @@ class RadarEngine:
             settings = self.store.get_settings(self.config.default_bark_url)
             interval = max(15, int(settings.get("poll_interval_seconds") or self.config.poll_interval_seconds))
             await asyncio.sleep(interval)
+
+    async def maybe_sync_holidays(self, now_dt: datetime | None = None) -> bool:
+        """Periodically sync CN/HK holiday calendars in the background (weekly)."""
+        now_ts = time.time()
+        if now_ts - self._last_holiday_attempt_at < HOLIDAY_RETRY_COOLDOWN_SECONDS:
+            return False
+        meta = self.store.get_holiday_sync_meta()
+        needs_sync = False
+        for market in ("cn", "hk"):
+            info = meta.get(market)
+            if not info or (now_ts - info["synced_at"]) >= HOLIDAY_SYNC_INTERVAL_SECONDS:
+                needs_sync = True
+                break
+        if not needs_sync:
+            return False
+        await self.sync_holidays(force=False, now_dt=now_dt)
+        return True
+
+    async def sync_holidays(self, *, force: bool = False, now_dt: datetime | None = None) -> dict:
+        """Fetch latest CN/HK holidays online and persist them into SQLite."""
+        async with self._holiday_sync_lock:
+            now_ts = time.time()
+            if not force and (now_ts - self._last_holiday_attempt_at) < 60:
+                return {"skipped": True, "meta": self.store.get_holiday_sync_meta()}
+            self._last_holiday_attempt_at = now_ts
+            cur_year = (now_dt or datetime.now(self.tz)).year
+            results = await self.holiday_fetcher(self.client, cur_year)
+            summary: dict[str, dict] = {}
+            for market, res in results.items():
+                if res.get("ok"):
+                    count = self.store.replace_synced_holidays(
+                        market,
+                        int(res["year_min"]),
+                        int(res["year_max"]),
+                        res.get("entries") or {},
+                        source=str(res.get("source") or ""),
+                    )
+                    summary[market] = {"ok": True, "synced_count": count, "source": res.get("source", "")}
+                else:
+                    err = str(res.get("error") or "同步失败")
+                    self.store.record_holiday_sync_error(market, err)
+                    summary[market] = {"ok": False, "error": err}
+            return {"ok": any(v.get("ok") for v in summary.values()), "results": summary, "meta": self.store.get_holiday_sync_meta()}
 
     async def _deliver(self, settings: dict, *, title: str, body: str, group: str, level: str) -> tuple[bool, str]:
         bark_url = settings.get("bark_url", "")
@@ -506,37 +629,99 @@ class RadarEngine:
         except Exception as exc:
             return False, str(exc)
 
-    async def run_cycle(self, *, force: bool = False) -> dict:
+    async def run_cycle(
+        self,
+        *,
+        force: bool = False,
+        now_dt: datetime | None = None,
+        markets: set[str] | None = None,
+        user_id: int | None = None,
+    ) -> dict:
         async with self._lock:
-            return await self._run_cycle(force)
+            return await self._run_cycle(force, now_dt=now_dt, markets=markets, user_id=user_id)
 
-    async def _run_cycle(self, force: bool) -> dict:
-        settings = self.store.get_settings(self.config.default_bark_url)
-        respect_hours = bool(settings.get("respect_market_hours", True))
-        now_dt = datetime.now(self.tz)
+    async def _run_cycle(
+        self,
+        force: bool,
+        *,
+        now_dt: datetime | None = None,
+        markets: set[str] | None = None,
+        user_id: int | None = None,
+    ) -> dict:
+        sys_settings = self.store.get_system_settings()
+        respect_hours = bool(sys_settings.get("respect_market_hours", True))
+        respect_holidays = bool(sys_settings.get("respect_holidays", True))
+        custom_holidays = sys_settings.get("custom_holidays")
+        synced_holidays = self.store.get_synced_holidays()
+        now_dt = now_dt or datetime.now(self.tz)
         checked = triggered = errors = 0
 
-        for item in self.store.list_items():
+        items = (
+            self.store.list_items(user_id=user_id)
+            if user_id is not None
+            else self.store.list_items(active_users_only=True)
+        )
+
+        # Deduplicate upstream quote/bar fetches per (symbol, market) across all users.
+        quote_cache: dict[tuple[str, str], tuple[Quote | None, str]] = {}
+        bars_cache: dict[tuple[str, str], tuple[list, dict]] = {}
+        user_settings_cache: dict[int, dict] = {}
+
+        def _get_user_settings(uid: int) -> dict:
+            if uid not in user_settings_cache:
+                user_settings_cache[uid] = self.store.get_settings(
+                    self.config.default_bark_url, user_id=uid
+                )
+            return user_settings_cache[uid]
+
+        for item in items:
             if not item["enabled"]:
                 continue
-            if not force and respect_hours and not is_market_open(item["market"], now_dt):
+            if markets is not None and item["market"] not in markets:
                 continue
+            if not force:
+                if respect_hours:
+                    if not is_market_open(
+                        item["market"],
+                        now_dt,
+                        custom_holidays=custom_holidays,
+                        respect_holidays=respect_holidays,
+                        synced_holidays=synced_holidays,
+                    ):
+                        continue
+                elif respect_holidays:
+                    trade_day = market_trade_date(item["market"], now_dt)
+                    if get_holiday_name(item["market"], trade_day, custom_holidays, synced_holidays) is not None:
+                        continue
             checked += 1
-            try:
-                quote = await self.fetcher(self.client, item["symbol"], item["market"])
-            except Exception as exc:
+            key = (item["symbol"].upper(), item["market"])
+            if key not in quote_cache:
+                try:
+                    q = await self.fetcher(self.client, item["symbol"], item["market"])
+                    quote_cache[key] = (q, "")
+                except Exception as exc:
+                    quote_cache[key] = (None, f"{type(exc).__name__}: {exc}")
+
+            quote, err_msg = quote_cache[key]
+            if quote is None:
                 errors += 1
-                self.store.update_quote(item["id"], error=f"{type(exc).__name__}: {exc}")
+                self.store.update_quote(item["id"], error=err_msg)
                 continue
 
-            try:
-                cached = await self.history.get_bars(item["symbol"], item["market"])
-            except Exception:
-                cached = []
-            bars = merge_live_bar(cached, quote)
-            if quote.percentile is None and len(bars) >= 10:
-                quote.percentile = compute_percentile(quote.price, [b.close for b in bars[-1250:]])
-            snap = indicators.snapshot(bars) if bars else {}
+            if key not in bars_cache:
+                try:
+                    cached = await self.history.get_bars(item["symbol"], item["market"])
+                except Exception:
+                    cached = []
+                merged = merge_live_bar(cached, quote)
+                if quote.percentile is None and len(merged) >= 10:
+                    quote.percentile = compute_percentile(quote.price, [b.close for b in merged[-1250:]])
+                snap_val = indicators.snapshot(merged) if merged else {}
+                bars_cache[key] = (merged, snap_val)
+
+            bars, snap = bars_cache[key]
+            item_uid = int(item.get("user_id") or 1)
+            u_settings = _get_user_settings(item_uid)
 
             alerts, new_grid_level = evaluate_rules(item, quote, snap=snap)
             self.store.update_quote(
@@ -558,23 +743,27 @@ class RadarEngine:
                 if not self.store.can_notify(item["id"], rule_key, item["cooldown_minutes"]):
                     continue
                 delivered, err_text = await self._deliver(
-                    settings, title=title, body=body, group=group, level="timeSensitive"
+                    u_settings, title=title, body=body, group=group, level="timeSensitive"
                 )
                 self.store.mark_notified(item["id"], rule_key)
                 self.store.record_history(
                     kind=group, title=title, body=body, delivered=delivered, error=err_text,
-                    item_id=item["id"], symbol=item["symbol"], name=label,
+                    item_id=item["id"], symbol=item["symbol"], name=label, user_id=item_uid,
                 )
                 triggered += 1
 
             # Strategy rules: edge-triggered (once per bar per signal) + cooldown.
             if len(bars) >= 3:
-                triggered += await self._run_strategies(item, label, quote, bars, snap, settings)
+                triggered += await self._run_strategies(
+                    item, label, quote, bars, snap, u_settings, user_id=item_uid
+                )
 
         self.last_run_at = time.time()
         return {"checked": checked, "triggered": triggered, "errors": errors}
 
-    async def _run_strategies(self, item, label, quote: Quote, bars, snap, settings) -> int:
+    async def _run_strategies(
+        self, item, label, quote: Quote, bars, snap, settings, *, user_id: int = 1
+    ) -> int:
         count = 0
         clean_label = _clean_name(label)
         sign = "+" if quote.change_pct >= 0 else ""
@@ -607,43 +796,108 @@ class RadarEngine:
                 self.store.mark_rule_fired(rule["id"], sig["key"], sig["date"], sig["label"])
                 self.store.record_history(
                     kind="策略信号", title=title, body=body, delivered=delivered, error=err_text,
-                    item_id=item["id"], symbol=item["symbol"], name=clean_label,
+                    item_id=item["id"], symbol=item["symbol"], name=clean_label, user_id=user_id,
                 )
                 count += 1
         return count
 
-    async def check_scheduled_digest(self):
-        settings = self.store.get_settings(self.config.default_bark_url)
-        if not settings.get("digest_enabled") or not settings.get("bark_url"):
-            return
-        now_dt = datetime.now(self.tz)
-        for hhmm in settings.get("digest_times") or []:
-            try:
-                hh, mm = (int(x) for x in hhmm.split(":"))
-            except ValueError:
-                continue
-            scheduled = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if not (timedelta(0) <= now_dt - scheduled < timedelta(minutes=DIGEST_WINDOW_MINUTES)):
-                continue
-            slot = f"{now_dt.date().isoformat()} {hhmm}"
-            if self.store.digest_sent(slot):
-                continue
-            self.store.mark_digest_sent(slot)
-            await self.send_digest()
-            return
+    async def check_scheduled_digest(self, now_dt: datetime | None = None) -> bool:
+        now_dt = now_dt or datetime.now(self.tz)
+        synced_holidays = self.store.get_synced_holidays()
+        any_sent = False
 
-    async def send_digest(self) -> dict:
-        settings = self.store.get_settings(self.config.default_bark_url)
+        for user in self.store.list_users():
+            if not user["enabled"]:
+                continue
+            uid = user["id"]
+            settings = self.store.get_settings(self.config.default_bark_url, user_id=uid)
+            if not settings.get("digest_enabled") or not settings.get("bark_url"):
+                continue
+            skip_holidays = bool(settings.get("skip_digest_on_holidays", True))
+            if skip_holidays:
+                custom_holidays = settings.get("custom_holidays")
+                active_markets = {
+                    i["market"] for i in self.store.list_items(user_id=uid) if i["enabled"]
+                } or {"cn"}
+                today = now_dt.date()
+                if not any(is_trading_day(m, today, custom_holidays, synced_holidays) for m in active_markets):
+                    continue
+            for hhmm in settings.get("digest_times") or []:
+                try:
+                    hh, mm = (int(x) for x in hhmm.split(":"))
+                except ValueError:
+                    continue
+                scheduled = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if not (timedelta(0) <= now_dt - scheduled < timedelta(minutes=DIGEST_WINDOW_MINUTES)):
+                    continue
+                slot = f"{uid}:{now_dt.date().isoformat()} {hhmm}"
+                if self.store.digest_sent(slot):
+                    continue
+                self.store.mark_digest_sent(slot)
+                try:
+                    await self.send_digest(user_id=uid, trading_only=skip_holidays, now_dt=now_dt)
+                    any_sent = True
+                except Exception as exc:
+                    self.store.record_history(
+                        kind="每日简报",
+                        title="📊 每日简报发送失败",
+                        body=str(exc),
+                        delivered=False,
+                        error=str(exc),
+                        user_id=uid,
+                    )
+                break
+        return any_sent
+
+    async def send_digest(
+        self,
+        *,
+        user_id: int = 1,
+        trading_only: bool = False,
+        now_dt: datetime | None = None,
+    ) -> dict:
+        uid = int(user_id)
+        settings = self.store.get_settings(self.config.default_bark_url, user_id=uid)
         bark_url = settings.get("bark_url", "")
         if not bark_url:
             raise ValueError("尚未配置 Bark 推送地址")
-        await self.run_cycle(force=True)
-        items = [i for i in self.store.list_items() if i["enabled"]]
-        if not items:
+        now_dt = now_dt or datetime.now(self.tz)
+
+        all_enabled = [i for i in self.store.list_items(user_id=uid) if i["enabled"]]
+        if not all_enabled:
             raise ValueError("当前没有已启用的自选标的")
 
-        title = f"📊 行情与估值简报 ({datetime.now(self.tz).strftime('%m-%d %H:%M')})"
+        skipped_labels: list[str] = []
+        target_markets: set[str] | None = None
+        if trading_only:
+            today = now_dt.date()
+            custom_holidays = settings.get("custom_holidays")
+            synced_holidays = self.store.get_synced_holidays()
+            enabled_markets = {i["market"] for i in all_enabled}
+            open_markets = {
+                m for m in enabled_markets if is_trading_day(m, today, custom_holidays, synced_holidays)
+            }
+            if not open_markets:
+                raise ValueError("今日所有自选标的所属市场均休市")
+            closed_markets = [m for m in MARKETS if m in enabled_markets and m not in open_markets]
+            for m in closed_markets:
+                short = MARKETS.get(m, m).split(" / ")[0]
+                h_name = get_holiday_name(m, today, custom_holidays, synced_holidays)
+                skipped_labels.append(f"{short}({h_name})" if h_name else f"{short}(休市)")
+            target_markets = open_markets
+
+        await self.run_cycle(force=True, now_dt=now_dt, markets=target_markets, user_id=uid)
+        items = [
+            i for i in self.store.list_items(user_id=uid)
+            if i["enabled"] and (target_markets is None or i["market"] in target_markets)
+        ]
+        if not items:
+            raise ValueError("当前没有可推送的自选标的")
+
+        title = f"📊 行情与估值简报 ({now_dt.strftime('%m-%d %H:%M')})"
         body = format_digest_body(items)
+        if skipped_labels:
+            body += f"\n\n⏸ 已跳过今日休市：{'、'.join(skipped_labels)}"
         await self.notifier.send(
             bark_url,
             title=title,
@@ -653,12 +907,14 @@ class RadarEngine:
             sound=settings.get("bark_sound", "minuet"),
             icon=settings.get("bark_icon", ""),
         )
-        return self.store.record_history(kind="每日简报", title=title, body=body, delivered=True)
+        return self.store.record_history(
+            kind="每日简报", title=title, body=body, delivered=True, user_id=uid
+        )
 
-    def _annotate_in_watchlist(self, rows: list[dict]) -> list[dict]:
+    def _annotate_in_watchlist(self, rows: list[dict], *, user_id: int = 1) -> list[dict]:
         watch_keys = {
             (i["symbol"].upper(), i["market"])
-            for i in self.store.list_items()
+            for i in self.store.list_items(user_id=user_id)
         }
         out = []
         for r in rows:
@@ -667,19 +923,19 @@ class RadarEngine:
             out.append(copy)
         return out
 
-    def get_cached_recommendations(self) -> dict:
+    def get_cached_recommendations(self, *, user_id: int = 1) -> dict:
         return {
             "scanned_at": self.last_rec_at,
             "categories": DISCOVERY_CATEGORIES,
             "universe_size": len(DISCOVERY_UNIVERSE),
-            "items": self._annotate_in_watchlist(self.last_recommendations),
+            "items": self._annotate_in_watchlist(self.last_recommendations, user_id=user_id),
         }
 
-    async def scan_recommendations(self, force: bool = False) -> dict:
+    async def scan_recommendations(self, force: bool = False, *, user_id: int = 1) -> dict:
         async with self._rec_lock:
             now = time.time()
             if not force and self.last_recommendations and (now - self.last_rec_at) < 900:
-                return self.get_cached_recommendations()
+                return self.get_cached_recommendations(user_id=user_id)
 
             sem = asyncio.Semaphore(4)
 
@@ -728,14 +984,15 @@ class RadarEngine:
             )
             self.last_recommendations = rows
             self.last_rec_at = time.time()
-            return self.get_cached_recommendations()
+            return self.get_cached_recommendations(user_id=user_id)
 
-    async def push_recommendations(self, top_n: int = 5) -> dict:
-        settings = self.store.get_settings(self.config.default_bark_url)
+    async def push_recommendations(self, top_n: int = 5, *, user_id: int = 1) -> dict:
+        uid = int(user_id)
+        settings = self.store.get_settings(self.config.default_bark_url, user_id=uid)
         bark_url = settings.get("bark_url", "")
         if not bark_url:
             raise ValueError("尚未配置 Bark 推送地址")
-        data = await self.scan_recommendations(force=False)
+        data = await self.scan_recommendations(force=False, user_id=uid)
         title, body = format_recommendations_push(data["items"], top_n=max(1, min(10, int(top_n))))
         await self.notifier.send(
             bark_url,
@@ -746,4 +1003,6 @@ class RadarEngine:
             sound=settings.get("bark_sound", "minuet"),
             icon=settings.get("bark_icon", ""),
         )
-        return self.store.record_history(kind="机会推荐", title=title, body=body, delivered=True)
+        return self.store.record_history(
+            kind="机会推荐", title=title, body=body, delivered=True, user_id=uid
+        )

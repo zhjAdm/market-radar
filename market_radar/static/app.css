@@ -100,12 +100,14 @@ body {
 
 .form-stack { display: flex; flex-direction: column; gap: 12px; }
 .form-stack label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; font-weight: 600; color: #374151; }
-.form-stack input, .form-stack select {
+.form-stack input, .form-stack select, .form-stack textarea {
   padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; font-size: 14px;
-  background: #fff; color: var(--text);
+  background: #fff; color: var(--text); font-family: inherit;
 }
+.form-stack textarea { resize: vertical; line-height: 1.4; }
 .form-stack label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 500; }
 .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
 
 .history-list { display: flex; flex-direction: column; gap: 10px; }
@@ -135,7 +137,7 @@ body {
 .toast.error { background: var(--danger); }
 
 @media (max-width: 540px) {
-  .row-2 { grid-template-columns: 1fr; }
+  .row-2, .row-3 { grid-template-columns: 1fr; }
 }
 
 /* --- Quant: indicator panel, strategy rules, backtest --- */
@@ -240,4 +242,16 @@ table.bt th { color: var(--muted); font-weight: 600; }
   background: #e2e8f0; color: #334155; margin-right: 6px;
 }
 .rank-tag.top { background: #0f766e; color: #fff; }
+
+/* --- Holiday rules section --- */
+.holiday-section {
+  border-top: 1px dashed var(--border);
+  padding-top: 12px;
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.holiday-list { display: flex; flex-wrap: wrap; gap: 6px; }
+
 
