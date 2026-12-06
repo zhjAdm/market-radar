@@ -7,6 +7,7 @@ Two kinds of data are fetched:
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 import re
 
 import httpx
@@ -20,6 +21,7 @@ CN_TZ = timezone(timedelta(hours=8))
 
 MARKETS = {
     "cn": "A股 / 场内ETF",
+    "fund": "场外基金 (公募)",
     "hk": "港股",
     "us": "美股 / 美股ETF",
     "commodity": "黄金 / 大宗商品",
@@ -31,6 +33,10 @@ PRESETS = [
     {"symbol": "512890", "market": "cn", "name": "红利低波ETF", "val_low_pct": 25, "val_high_pct": 85},
     {"symbol": "513100", "market": "cn", "name": "纳指ETF", "val_low_pct": 20, "val_high_pct": 85},
     {"symbol": "518880", "market": "cn", "name": "黄金ETF", "change_pct_below": -1.5, "change_pct_above": 1.5},
+    {"symbol": "110011", "market": "fund", "name": "易方达优质精选", "val_low_pct": 20, "val_high_pct": 80},
+    {"symbol": "005827", "market": "fund", "name": "易方达蓝筹精选", "val_low_pct": 20, "val_high_pct": 80},
+    {"symbol": "000216", "market": "fund", "name": "华安黄金联接C", "change_pct_below": -1.5, "change_pct_above": 1.5},
+    {"symbol": "050025", "market": "fund", "name": "博时标普500联接A", "val_low_pct": 20, "val_high_pct": 85},
     {"symbol": "QQQ", "market": "us", "name": "纳斯达克100 (QQQ)", "val_low_pct": 20, "val_high_pct": 85},
     {"symbol": "SPY", "market": "us", "name": "标普500 (SPY)", "val_low_pct": 20, "val_high_pct": 85},
     {"symbol": "3033.HK", "market": "hk", "name": "恒生科技ETF", "val_low_pct": 20, "val_high_pct": 80},
@@ -401,10 +407,238 @@ async def fetch_tencent_bars(client: httpx.AsyncClient, symbol: str, market: str
     return [by_date[d] for d in sorted(by_date)]
 
 
+# --- Off-exchange public funds (Tiantian / EastMoney) ---
+
+FUND_HEADERS = {"User-Agent": USER_AGENT, "Referer": "https://fundf10.eastmoney.com/"}
+
+
+def to_fund_code(symbol: str) -> str:
+    raw = symbol.strip().upper()
+    if raw.startswith("OF"):
+        raw = raw[2:]
+    code = raw.split(".")[0]
+    if not re.fullmatch(r"\d{6}", code):
+        raise ValueError(f"场外基金代码应为 6 位数字: {symbol}")
+    return code
+
+
+def _parse_jsonp_object(text: str) -> dict:
+    s = (text or "").strip()
+    lbrace = s.find("{")
+    rbrace = s.rfind("}")
+    if lbrace == -1 or rbrace == -1 or rbrace <= lbrace:
+        return {}
+    try:
+        obj = json.loads(s[lbrace:rbrace + 1])
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+async def fetch_fund_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
+    """Fetch live intraday estimate (or latest official NAV fallback) for a Chinese public fund."""
+    code = to_fund_code(symbol)
+
+    # 1. Try Tiantian intraday estimate endpoint (fast, includes gszzl & gsz).
+    try:
+        resp = await client.get(
+            f"https://fundgz.1234567.com.cn/js/{code}.js",
+            headers=FUND_HEADERS,
+        )
+        if resp.status_code == 200:
+            data = _parse_jsonp_object(resp.text)
+            gsz = data.get("gsz")
+            dwjz = data.get("dwjz")
+            price_raw = gsz if gsz not in (None, "", "-") else dwjz
+            if price_raw not in (None, "", "-"):
+                price = float(price_raw)
+                chg_raw = data.get("gszzl")
+                change_pct = float(chg_raw) if chg_raw not in (None, "", "-") else 0.0
+                gztime = str(data.get("gztime") or "").strip()
+                jzrq = str(data.get("jzrq") or "").strip()
+                trade_date = gztime[:10] if len(gztime) >= 10 else (jzrq[:10] if len(jzrq) >= 10 else None)
+                return Quote(
+                    symbol=code,
+                    market="fund",
+                    name=str(data.get("name") or code).strip(),
+                    price=round(price, 4),
+                    change_pct=round(change_pct, 2),
+                    currency="CNY",
+                    date=trade_date,
+                )
+    except (httpx.HTTPError, ValueError):
+        pass
+
+    # 2. Fallback: official historical NAV list (works for QDII / bond funds without intraday estimate).
+    resp = await client.get(
+        "https://api.fund.eastmoney.com/f10/lsjz",
+        params={"fundCode": code, "pageIndex": 1, "pageSize": 2},
+        headers=FUND_HEADERS,
+    )
+    resp.raise_for_status()
+    payload = resp.json() or {}
+    rows = ((payload.get("Data") or {}).get("LSJZList")) or []
+    if not rows:
+        raise ValueError(f"未找到场外基金净值: {code}")
+    latest = rows[0]
+    nav_str = latest.get("DWJZ")
+    if not nav_str:
+        raise ValueError(f"基金缺少有效净值: {code}")
+    price = float(nav_str)
+    chg_str = latest.get("JZZZL")
+    if chg_str not in (None, "", "-"):
+        change_pct = float(chg_str)
+    elif len(rows) >= 2 and rows[1].get("DWJZ"):
+        prev = float(rows[1]["DWJZ"])
+        change_pct = (price - prev) / prev * 100.0 if prev > 0 else 0.0
+    else:
+        change_pct = 0.0
+    fund_name = code
+    try:
+        pz = await client.get(
+            f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
+            headers=FUND_HEADERS,
+        )
+        if pz.status_code == 200:
+            m = re.search(r'var\s+fS_name\s*=\s*"([^"]+)"', pz.text)
+            if m and m.group(1).strip():
+                fund_name = m.group(1).strip()
+    except httpx.HTTPError:
+        pass
+    return Quote(
+        symbol=code,
+        market="fund",
+        name=fund_name,
+        price=round(price, 4),
+        change_pct=round(change_pct, 2),
+        currency="CNY",
+        date=str(latest.get("FSRQ") or "")[:10] or None,
+    )
+
+
+def _extract_js_array(text: str, var_name: str) -> list:
+    m = re.search(rf"var\s+{re.escape(var_name)}\s*=\s*(\[.*?\])\s*;", text, re.S)
+    if not m:
+        return []
+    try:
+        arr = json.loads(m.group(1))
+        return arr if isinstance(arr, list) else []
+    except ValueError:
+        return []
+
+
+async def fetch_fund_bars(client: httpx.AsyncClient, symbol: str, days: int = 1300) -> list[Bar]:
+    """Fetch official daily NAV history for a Chinese public fund.
+
+    Prefers forward-adjusted cumulative NAV (``Data_ACWorthTrend`` scaled to match
+    the latest unit NAV) so dividends and splits do not create artificial drops
+    in percentiles, moving averages, or drawdown calculations.
+    """
+    code = to_fund_code(symbol)
+    bars: list[Bar] = []
+
+    # 1. Primary: pingzhongdata JS contains full NAV history in a single request.
+    try:
+        resp = await client.get(
+            f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
+            headers=FUND_HEADERS,
+        )
+        if resp.status_code == 200:
+            unit_trend = _extract_js_array(resp.text, "Data_netWorthTrend")
+            ac_trend = _extract_js_array(resp.text, "Data_ACWorthTrend")
+
+            # Compute forward-adjustment scale factor from latest valid unit / AC NAV.
+            latest_unit = None
+            for row in reversed(unit_trend):
+                if isinstance(row, dict) and row.get("y") not in (None, ""):
+                    try:
+                        v = float(row["y"])
+                        if v > 0:
+                            latest_unit = v
+                            break
+                    except (TypeError, ValueError):
+                        pass
+
+            if ac_trend and latest_unit is not None:
+                latest_ac = None
+                for row in reversed(ac_trend):
+                    if isinstance(row, list) and len(row) >= 2 and row[1] not in (None, ""):
+                        try:
+                            v = float(row[1])
+                            if v > 0:
+                                latest_ac = v
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                if latest_ac and latest_ac > 0:
+                    scale = latest_unit / latest_ac
+                    for row in ac_trend[-max(1, int(days)):]:
+                        if not isinstance(row, list) or len(row) < 2:
+                            continue
+                        x, y = row[0], row[1]
+                        if x is None or y is None:
+                            continue
+                        try:
+                            nav = round(float(y) * scale, 4)
+                            if nav <= 0:
+                                continue
+                            d = datetime.fromtimestamp(float(x) / 1000.0, CN_TZ).date().isoformat()
+                            bars.append(Bar(date=d, open=nav, high=nav, low=nav, close=nav, volume=0.0))
+                        except (TypeError, ValueError, OSError):
+                            continue
+                    if bars:
+                        return bars
+
+            if unit_trend:
+                for row in unit_trend[-max(1, int(days)):]:
+                    if not isinstance(row, dict):
+                        continue
+                    x = row.get("x")
+                    y = row.get("y")
+                    if x is None or y is None:
+                        continue
+                    try:
+                        nav = float(y)
+                        if nav <= 0:
+                            continue
+                        d = datetime.fromtimestamp(float(x) / 1000.0, CN_TZ).date().isoformat()
+                        bars.append(Bar(date=d, open=nav, high=nav, low=nav, close=nav, volume=0.0))
+                    except (TypeError, ValueError, OSError):
+                        continue
+                if bars:
+                    return bars
+    except httpx.HTTPError:
+        pass
+
+    # 2. Fallback: paginated lsjz API (up to 200 recent trading days).
+    resp = await client.get(
+        "https://api.fund.eastmoney.com/f10/lsjz",
+        params={"fundCode": code, "pageIndex": 1, "pageSize": min(200, max(20, int(days)))},
+        headers=FUND_HEADERS,
+    )
+    resp.raise_for_status()
+    rows = (((resp.json() or {}).get("Data") or {}).get("LSJZList")) or []
+    by_date: dict[str, Bar] = {}
+    for row in rows:
+        d = str(row.get("FSRQ") or "")[:10]
+        nav_str = row.get("DWJZ")
+        if not d or not nav_str:
+            continue
+        try:
+            nav = float(nav_str)
+            if nav > 0:
+                by_date[d] = Bar(date=d, open=nav, high=nav, low=nav, close=nav, volume=0.0)
+        except ValueError:
+            continue
+    return [by_date[d] for d in sorted(by_date)]
+
+
 # --- Dispatchers ---
 
 
 async def fetch_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Quote:
+    if market == "fund":
+        return await fetch_fund_quote(client, symbol)
     if market == "cn":
         try:
             return await fetch_cn_quote(client, symbol)
@@ -419,6 +653,8 @@ async def fetch_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Qu
 
 
 async def fetch_bars(client: httpx.AsyncClient, symbol: str, market: str, days: int = 1300) -> list[Bar]:
+    if market == "fund":
+        return await fetch_fund_bars(client, symbol, days)
     if market == "cn":
         try:
             return await fetch_cn_bars(client, symbol, days)

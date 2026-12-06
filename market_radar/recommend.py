@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 DISCOVERY_CATEGORIES = {
     "broad": "宽基指数",
     "dividend": "红利价值",
@@ -272,3 +274,342 @@ def format_recommendations_push(items: list[dict], top_n: int = 5) -> tuple[str,
         blocks.append("\n".join(card))
     blocks.append("注：基于价格分位与技术指标量化打分，仅供参考")
     return title, "\n\n".join(blocks)
+
+
+# --- Off-exchange public fund momentum rotation & smart DCA advisor ---
+
+FUND_ROTATION_UNIVERSE: list[dict] = [
+    {"symbol": "110020", "market": "fund", "name": "易方达沪深300联接A", "role": "A股宽基", "defensive": False},
+    {"symbol": "005094", "market": "fund", "name": "万家中证红利联接A", "role": "红利价值", "defensive": False},
+    {"symbol": "110026", "market": "fund", "name": "易方达创业板联接A", "role": "成长弹性", "defensive": False},
+    {"symbol": "012804", "market": "fund", "name": "华夏恒生科技联接A", "role": "港股科技", "defensive": False},
+    {"symbol": "050025", "market": "fund", "name": "博时标普500联接A", "role": "美股宽基", "defensive": False},
+    {"symbol": "161130", "market": "fund", "name": "易方达纳指100联接A", "role": "美股科技", "defensive": False},
+    {"symbol": "000216", "market": "fund", "name": "华安黄金易联接C", "role": "黄金避险", "defensive": False},
+    {"symbol": "004672", "market": "fund", "name": "博时安悦短债A", "role": "短债防守", "defensive": True},
+]
+
+
+def evaluate_fund_metrics(closes: list[float]) -> dict:
+    """Compute 20d/60d momentum, volatility, MA20/MA250 deviation, and smart DCA multiplier."""
+    valid = [float(c) for c in closes if isinstance(c, (int, float)) and c > 0]
+    n = len(valid)
+    if n < 21:
+        return {
+            "ret_20d": None,
+            "ret_60d": None,
+            "vol_20d": None,
+            "momentum_score": None,
+            "above_ma20": None,
+            "ma250_dev": None,
+            "dca_mult": 1.0,
+            "dca_label": "常规 1.0x",
+        }
+
+    cur = valid[-1]
+    ret_20d = (cur / valid[-21] - 1.0) * 100.0
+    ret_60d = (cur / valid[-61] - 1.0) * 100.0 if n >= 61 else None
+
+    daily_rets = [
+        (valid[i] / valid[i - 1] - 1.0) * 100.0
+        for i in range(n - 20, n)
+        if valid[i - 1] > 0
+    ]
+    mean_r = sum(daily_rets) / len(daily_rets) if daily_rets else 0.0
+    var = sum((r - mean_r) ** 2 for r in daily_rets) / len(daily_rets) if daily_rets else 0.0
+    vol_20d = math.sqrt(var)
+
+    ma20 = sum(valid[-20:]) / 20.0
+    above_ma20 = cur >= ma20
+
+    # Risk-adjusted momentum score: reward strong 20d return with smoother path.
+    mom_score = ret_20d / max(vol_20d, 0.5)
+    if ret_60d is not None:
+        mom_score = mom_score * 0.75 + (ret_60d / max(vol_20d * 2.0, 1.0)) * 0.25
+
+    ma250_dev = None
+    dca_mult = 1.0
+    dca_label = "常规 1.0x"
+    if n >= 120:
+        win = valid[-250:] if n >= 250 else valid[-120:]
+        ma_long = sum(win) / len(win)
+        ma250_dev = (cur / ma_long - 1.0) * 100.0
+        if ma250_dev <= -15.0:
+            dca_mult = 2.0
+            dca_label = "加倍定投 2.0x"
+        elif ma250_dev <= -5.0:
+            dca_mult = 1.5
+            dca_label = "加大定投 1.5x"
+        elif ma250_dev >= 15.0:
+            dca_mult = 0.5
+            dca_label = "高位减投 0.5x"
+
+    return {
+        "ret_20d": round(ret_20d, 2),
+        "ret_60d": round(ret_60d, 2) if ret_60d is not None else None,
+        "vol_20d": round(vol_20d, 2),
+        "momentum_score": round(mom_score, 2),
+        "above_ma20": above_ma20,
+        "ma250_dev": round(ma250_dev, 1) if ma250_dev is not None else None,
+        "dca_mult": dca_mult,
+        "dca_label": dca_label,
+    }
+
+
+def rank_fund_rotation(rows: list[dict], *, top_n: int = 2) -> dict:
+    """Rank fund rotation candidates and decide risk-on Top N vs defensive bond mode."""
+    risk_rows = [r for r in rows if not r.get("defensive")]
+    def_rows = [r for r in rows if r.get("defensive")]
+
+    risk_rows.sort(
+        key=lambda r: (
+            r.get("momentum_score") is not None,
+            r.get("momentum_score") if r.get("momentum_score") is not None else -9999.0,
+        ),
+        reverse=True,
+    )
+
+    eligible = [
+        r for r in risk_rows
+        if r.get("ret_20d") is not None and r["ret_20d"] > 0 and r.get("above_ma20")
+    ]
+    defensive_mode = len(eligible) == 0
+
+    selected_symbols = (
+        {r["symbol"] for r in def_rows[:1]}
+        if defensive_mode
+        else {r["symbol"] for r in eligible[:top_n]}
+    )
+
+    ordered = risk_rows + def_rows
+    out_items: list[dict] = []
+    for r in ordered:
+        copy = dict(r)
+        if r["symbol"] in selected_symbols:
+            copy["signal"] = "defensive" if defensive_mode else "hold"
+            copy["signal_label"] = "建议防守持有" if defensive_mode else "轮动建议持有"
+        elif r.get("defensive"):
+            copy["signal"] = "standby"
+            copy["signal_label"] = "防守备用"
+        else:
+            copy["signal"] = "watch"
+            copy["signal_label"] = "观望/轮出"
+        out_items.append(copy)
+
+    if defensive_mode:
+        advice = "当前全部风险资产基金 20 日动量转弱或跌破 MA20，建议切入短债防守（注意避开持有未满 7 天 1.5% 赎回费）。"
+    else:
+        picks = "、".join(f"{r['name']}({r['symbol']})" for r in eligible[:top_n])
+        advice = f"当前最强轮动标的：{picks}（建议每 1–2 周调仓一次，避开 7 天 1.5% 短期赎回费）。"
+
+    return {
+        "defensive_mode": defensive_mode,
+        "advice": advice,
+        "items": out_items,
+    }
+
+
+def format_fund_rotation_push(rotation: dict) -> tuple[str, str]:
+    """Format fund momentum rotation + smart DCA summary for Bark push."""
+    defensive = bool(rotation.get("defensive_mode"))
+    title = "🛡️ 基金轮动：建议短债防守" if defensive else "🔄 基金动量轮动与定投建议"
+    items = rotation.get("items") or []
+    if not items:
+        return title, "暂无基金轮动数据，请先执行一次基金轮动扫描。"
+    blocks = [rotation.get("advice") or ""]
+    for idx, it in enumerate(items, 1):
+        r20 = f"{it['ret_20d']:+.2f}%" if it.get("ret_20d") is not None else "—"
+        score = f"{it['momentum_score']:.2f}" if it.get("momentum_score") is not None else "—"
+        tag = "✅ " if it.get("signal") in ("hold", "defensive") else "▫️ "
+        head = f"{tag}{idx}. {it['name']}({it['symbol']}) · {it.get('signal_label', '')}"
+        meta = f"20日 {r20} · 动量分 {score} · 定投 {it.get('dca_label', '1.0x')}"
+        blocks.append(f"{head}\n{meta}")
+    return title, "\n\n".join(b for b in blocks if b)
+
+
+def advise_watchlist_action(
+    percentile: float | None,
+    snap: dict | None = None,
+    change_pct: float | None = None,
+    rec: dict | None = None,
+) -> dict:
+    """Produce a clear, evidence-backed buy/watch/avoid action hint for watchlist items."""
+    snap = snap or {}
+    rec = rec or score_item(percentile, snap, change_pct)
+    score = rec.get("score")
+    rsi = snap.get("rsi14")
+    reasons = rec.get("reasons") or []
+    reason_text = "、".join(reasons[:3]) if reasons else "指标处于常规区间"
+
+    if score is None:
+        return {
+            "action": "watch",
+            "label": "⚪ 待刷新行情",
+            "tone": "neutral",
+            "reason": "刷新行情与日线后自动生成买卖提示",
+            "push_rule": None,
+        }
+
+    if score >= 70 or (percentile is not None and percentile <= 20 and rsi is not None and rsi <= 35):
+        return {
+            "action": "buy",
+            "label": "🟢 适合分批买入",
+            "tone": "good",
+            "reason": f"综合 {score} 分（{reason_text}），具备左侧/低位分批建仓性价比",
+            "push_rule": "action_buy",
+        }
+    if score >= 62:
+        return {
+            "action": "buy_watch",
+            "label": "🟢 偏低可关注买点",
+            "tone": "good",
+            "reason": f"综合 {score} 分（{reason_text}），可结合定投或回调分批介入",
+            "push_rule": None,
+        }
+    if score <= 30 or (percentile is not None and percentile >= 85 and rsi is not None and rsi >= 70):
+        return {
+            "action": "avoid",
+            "label": "🔴 偏高慎追 / 留意卖点",
+            "tone": "warn",
+            "reason": f"综合 {score} 分（{reason_text}），短期追高盈亏比偏弱",
+            "push_rule": "action_avoid",
+        }
+    if score <= 38:
+        return {
+            "action": "caution",
+            "label": "🟠 偏高暂缓买入",
+            "tone": "warn",
+            "reason": f"综合 {score} 分（{reason_text}），建议等待回调再看",
+            "push_rule": None,
+        }
+    return {
+        "action": "watch",
+        "label": "⚪ 观望等待",
+        "tone": "neutral",
+        "reason": f"综合 {score} 分（{reason_text}），暂未出现明显买卖极值",
+        "push_rule": None,
+    }
+
+
+def advise_holding_action(
+    holding: dict,
+    percentile: float | None = None,
+    snap: dict | None = None,
+) -> dict:
+    """Produce a clear sell/add/hold action hint combining position PnL, targets, and market state."""
+    snap = snap or {}
+    pnl_pct = holding.get("pnl_pct")
+    dd_peak = holding.get("drawdown_from_peak_pct")
+    avg_cost = float(holding.get("avg_cost") or 0)
+    peak_price = float(holding.get("peak_price") or 0)
+    rsi = snap.get("rsi14")
+    is_fund = holding.get("market") == "fund"
+    holding_days = holding.get("holding_days")
+    fund_locked_7d = bool(is_fund and holding_days is not None and holding_days < 7)
+
+    if pnl_pct is None:
+        return {
+            "action": "hold",
+            "label": "⚪ 待刷新行情",
+            "tone": "neutral",
+            "reason": "点击「刷新持仓」后生成实时买卖建议",
+            "push_rule": None,
+        }
+
+    # 1. Hard stop-loss
+    if holding.get("stop_loss_pct") is not None:
+        sl = abs(float(holding["stop_loss_pct"]))
+        if pnl_pct <= -sl:
+            return {
+                "action": "sell",
+                "label": "🛑 触及止损，建议减仓/止损",
+                "tone": "warn",
+                "reason": f"当前浮亏 {pnl_pct:.2f}%，已跌破设定止损线 -{sl:.1f}%",
+                "push_rule": "stop_loss",
+            }
+
+    # 2. Trailing stop from peak
+    if holding.get("trailing_stop_pct") is not None and peak_price > avg_cost and dd_peak is not None:
+        ts = abs(float(holding["trailing_stop_pct"]))
+        if dd_peak >= ts:
+            return {
+                "action": "sell",
+                "label": "📉 触发移动止盈，建议锁定利润",
+                "tone": "warn",
+                "reason": f"自买入后高点 {peak_price} 回撤 {dd_peak:.2f}%（阈值 {ts:.1f}%），当前浮盈 {pnl_pct:+.2f}%",
+                "push_rule": "trailing_stop",
+            }
+
+    # 3. Hard take-profit target
+    if holding.get("take_profit_pct") is not None:
+        tp = float(holding["take_profit_pct"])
+        if pnl_pct >= tp:
+            extra = "（注：公募未满7天赎回收1.5%惩罚费，可等满7天再卖）" if fund_locked_7d else ""
+            return {
+                "action": "hold" if fund_locked_7d else "sell",
+                "label": "🎯 达止盈线（等满7天）" if fund_locked_7d else "🎯 达到止盈目标，建议分批卖出",
+                "tone": "good",
+                "reason": f"当前浮盈 +{pnl_pct:.2f}%，已达设定目标 +{tp:.1f}%{extra}",
+                "push_rule": None if fund_locked_7d else "take_profit",
+            }
+
+    # 4. Fund < 7 days soft lock notice
+    if fund_locked_7d:
+        rem = max(1, 7 - int(holding_days))
+        return {
+            "action": "hold",
+            "label": f"⏳ 持有未满7天（还差{rem}天免惩罚费）",
+            "tone": "neutral",
+            "reason": f"当前浮盈 {pnl_pct:+.2f}%；场外公募持有不足7自然日赎回收1.5%惩罚费，暂建议持有",
+            "push_rule": None,
+        }
+
+    # 5. Market-driven high-zone profit-taking hint
+    high_pct = percentile is not None and percentile >= 80
+    high_rsi = rsi is not None and rsi >= 72
+    if pnl_pct >= 8.0 and (high_pct or high_rsi):
+        ev = []
+        if high_pct:
+            ev.append(f"近5年高位({percentile:.1f}%)")
+        if high_rsi:
+            ev.append(f"RSI超买({rsi:.1f})")
+        return {
+            "action": "sell",
+            "label": "🔴 高位超买，可考虑分批止盈",
+            "tone": "warn",
+            "reason": f"已有浮盈 +{pnl_pct:.2f}% 且处于{'、'.join(ev)}，可考虑逢高兑现部分利润",
+            "push_rule": "advice_high_sell",
+        }
+
+    # 6. Market-driven low-zone add-on hint
+    low_pct = percentile is not None and percentile <= 25
+    low_rsi = rsi is not None and rsi <= 32
+    if pnl_pct <= -5.0 and (low_pct or low_rsi):
+        ev = []
+        if low_pct:
+            ev.append(f"近5年低位({percentile:.1f}%)")
+        if low_rsi:
+            ev.append(f"RSI超卖({rsi:.1f})")
+        return {
+            "action": "add",
+            "label": "🟢 低位超卖，可考虑分批补仓",
+            "tone": "good",
+            "reason": f"当前浮亏 {pnl_pct:.2f}% 但处于{'、'.join(ev)}，可按计划分批补仓摊薄成本",
+            "push_rule": "advice_low_add",
+        }
+
+    if pnl_pct >= 5.0:
+        return {
+            "action": "hold",
+            "label": "✅ 盈利持有中，继续跟踪",
+            "tone": "good",
+            "reason": f"当前浮盈 +{pnl_pct:.2f}%，未触及止盈或高位超买信号",
+            "push_rule": None,
+        }
+    return {
+        "action": "hold",
+        "label": "⏸️ 继续持有观望",
+        "tone": "neutral",
+        "reason": f"当前浮盈亏 {pnl_pct:+.2f}%，暂未触及止盈/止损或极端估值区间",
+        "push_rule": None,
+    }

@@ -16,7 +16,7 @@ import re
 
 import httpx
 
-CUSTOM_HOLIDAY_SCOPES = ("all", "cn", "hk", "us", "commodity", "fx")
+CUSTOM_HOLIDAY_SCOPES = ("all", "cn", "fund", "hk", "us", "commodity", "fx")
 
 CN_HOLIDAY_URLS = (
     "https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json",
@@ -157,7 +157,7 @@ _HK_SCHEDULES: dict[int, list[tuple[str, str, str]]] = {
 def builtin_holidays(market: str, year: int) -> dict[date, str]:
     """Return built-in exchange holidays ``{date: name}`` for a market and year."""
     out: dict[date, str] = {}
-    if market == "cn":
+    if market in ("cn", "fund"):
         if year in _CN_SCHEDULES:
             for s, e, label in _CN_SCHEDULES[year]:
                 _expand_range(s, e, label, out)
@@ -321,7 +321,8 @@ def get_holiday_name(
         if hit:
             return hit
     if isinstance(synced_holidays, dict):
-        market_map = synced_holidays.get(market)
+        lookup_market = "cn" if market == "fund" else market
+        market_map = synced_holidays.get(market) or synced_holidays.get(lookup_market)
         if isinstance(market_map, dict):
             hit = market_map.get(d.isoformat())
             if hit:

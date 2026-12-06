@@ -38,14 +38,34 @@
     </header>
 
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="watchlist" type="button">自选标的</button>
-      <button class="tab" data-tab="discover" type="button">机会推荐</button>
+      <button class="tab active" data-tab="holdings" type="button">我的持仓</button>
+      <button class="tab" data-tab="watchlist" type="button">自选监控</button>
+      <button class="tab" data-tab="discover" type="button">发现新机会</button>
       <button class="tab" data-tab="settings" type="button">Bark 与推送</button>
       <button class="tab" data-tab="history" type="button">推送历史</button>
+      <button class="tab" data-tab="quant" type="button">量化回测</button>
       <button id="tab-btn-users" class="tab" data-tab="users" type="button" hidden>用户管理</button>
     </nav>
 
-    <section id="tab-watchlist" class="tab-panel">
+    <section id="tab-holdings" class="tab-panel">
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>我的持仓监控</h2>
+            <p class="muted">记录已买入标的的成本与份额，自动监控目标止盈、止损线、移动止盈回撤及公募满 7 天免惩罚费并推送 Bark</p>
+          </div>
+          <div class="top-actions">
+            <button id="btn-refresh-holdings" class="btn" type="button">刷新持仓</button>
+            <button id="btn-new-holding" class="btn primary" type="button">+ 记录买入</button>
+          </div>
+        </div>
+        <div id="holdings-summary" class="bt-summary"></div>
+      </div>
+
+      <div id="holdings-list" class="grid"></div>
+    </section>
+
+    <section id="tab-watchlist" class="tab-panel" hidden>
       <div class="card">
         <div class="section-head">
           <h2>常用标的一键添加</h2>
@@ -73,6 +93,21 @@
       <div class="card">
         <div class="section-head">
           <div>
+            <h2>基金动量轮动 · 智能定投建议</h2>
+            <p id="fund-rot-status" class="muted">基于 20 日风险调整动量 + MA20 趋势过滤，自动选出强势 Top 2（全弱时切短债防守），附带 MA250 智能定投倍率建议</p>
+          </div>
+          <div class="top-actions">
+            <button id="btn-scan-fund-rot" class="btn primary" type="button">扫描基金轮动</button>
+            <button id="btn-push-fund-rot" class="btn" type="button">推送到 Bark</button>
+          </div>
+        </div>
+        <div id="fund-rot-advice" class="rec-box neutral" hidden></div>
+        <div id="fund-rot-list" class="grid" style="margin-top: 10px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <div>
             <h2>每日机会榜单 · 标的发现</h2>
             <p id="discover-status" class="muted">基于近5年价格分位、短线超买超卖与趋势动量综合打分（仅供参考）</p>
           </div>
@@ -82,9 +117,258 @@
           </div>
         </div>
         <div id="discover-cats" class="chips"></div>
+        <label class="check" style="margin-top: 8px;">
+          <input id="discover-only-new" type="checkbox" checked>
+          仅看未关注的新机会（自动过滤已持仓与已自选标的）
+        </label>
       </div>
 
       <div id="discover-list" class="grid"></div>
+    </section>
+
+    <section id="tab-quant" class="tab-panel" hidden>
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>指数估值与股债性价比（ERP · V0.2）</h2>
+            <p class="muted">基于时点可得（PIT）PE/PB 历史分位与 10 年期国债收益率计算股债风险溢价</p>
+          </div>
+        </div>
+        <div id="quant-val-grid" class="bt-summary"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>量化研究引擎 · V0.1 / V0.2 受控样本回测</h2>
+            <p id="quant-snap-meta" class="muted">支持 A 股、场内 ETF 与场外公募三类资产独立执行规则、ETF 轮动与智能定投 L2 基准对照</p>
+          </div>
+          <div class="top-actions">
+            <button id="btn-quant-fetch-real" class="btn primary" type="button">拉取真实 ETF 快照</button>
+            <button id="btn-quant-reload" class="btn" type="button">刷新快照与记录</button>
+            <button id="btn-quant-seed" class="btn ghost" type="button">重置受控样本</button>
+          </div>
+        </div>
+        <div id="quant-degradation" class="rec-box neutral" hidden></div>
+      </div>
+
+      <form id="quant-run-form" class="card form-stack">
+        <h2>提交可复跑回测任务</h2>
+        <div class="row-3">
+          <label>
+            数据快照
+            <select id="q-snapshot" required></select>
+          </label>
+          <label>
+            策略模板
+            <select id="q-strategy">
+              <option value="buy_and_hold">买入持有（三类资产组合 · L1）</option>
+              <option value="regular_dca">普通定投（含外部现金流 XIRR · L1）</option>
+              <option value="etf_rotation">ETF 相对强弱轮动 + MA过滤（含 L2 基准）</option>
+              <option value="smart_dca">智能定投（均线偏离 / 估值分位 · 含 L2 同额普通定投基准）</option>
+              <option value="multifactor_a_share">A 股多因子选股（PIT财报/中性化 · 含 L2 成分等权基准）</option>
+            </select>
+          </label>
+          <label>
+            初始资金（RMB）
+            <input id="q-initial-cash" type="number" min="100" step="100" value="100000" required>
+          </label>
+        </div>
+
+        <div class="row-3">
+          <label>
+            开始日期
+            <input id="q-start-date" type="date" value="2026-04-01" required>
+          </label>
+          <label>
+            结束日期
+            <input id="q-end-date" type="date" value="2026-06-30" required>
+          </label>
+          <label>
+            成交价口径
+            <select id="q-fill-mode">
+              <option value="next_open">次日开盘价（默认）</option>
+              <option value="next_vwap">次日 VWAP</option>
+              <option value="next_close">次日收盘价</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row-2">
+          <label>
+            闲置现金年化利率（%，如 1.5 代表货基代理，0=不计息）
+            <input id="q-idle-rate" type="number" min="0" max="10" step="0.1" value="0">
+          </label>
+          <label>
+            单边滑点（bps，如 5 = 0.05%）
+            <input id="q-slippage-bps" type="number" min="0" max="100" step="1" value="0">
+          </label>
+        </div>
+
+        <div id="q-bh-box">
+          <div class="sub-head">组合权重配置（合计 ≤ 1.0，自动按三类资产执行规则撮合）</div>
+          <div id="q-alloc-grid" class="row-2"></div>
+        </div>
+
+        <div id="q-rot-box" hidden>
+          <div class="row-3">
+            <label>
+              动量回看窗口（交易日）
+              <input id="q-rot-lookback" type="number" min="5" max="120" value="20">
+            </label>
+            <label>
+              持有数量（Top K）
+              <input id="q-rot-topk" type="number" min="1" max="10" value="2">
+            </label>
+            <label>
+              MA 趋势过滤周期（0=关闭，不足留现金）
+              <input id="q-rot-ma" type="number" min="0" max="120" value="20">
+            </label>
+          </div>
+          <div class="row-2" style="margin-top: 8px;">
+            <label>
+              调仓频率
+              <select id="q-rot-freq">
+                <option value="monthly">按月调仓</option>
+                <option value="weekly">按周调仓</option>
+              </select>
+            </label>
+            <label>
+              最短上市天数资格（防新发噪音）
+              <input id="q-rot-minlist" type="number" min="1" max="120" value="20">
+            </label>
+          </div>
+        </div>
+
+        <div id="q-dca-box" hidden>
+          <div class="row-3">
+            <label>
+              定投标的
+              <select id="q-dca-instrument"></select>
+            </label>
+            <label>
+              基础每期定投金额（RMB）
+              <input id="q-dca-amount" type="number" min="100" step="100" value="2000">
+            </label>
+            <label>
+              定投频率
+              <select id="q-dca-freq">
+                <option value="monthly">按月定投</option>
+                <option value="weekly">按周定投</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-3" style="margin-top: 8px;">
+            <label>
+              每月定投日（1–28）
+              <input id="q-dca-dom" type="number" min="1" max="28" value="6">
+            </label>
+            <label>
+              遇停牌 / 封板 / 暂停申购处理
+              <select id="q-dca-blocked">
+                <option value="defer">顺延至下一可交易/开放日</option>
+                <option value="skip">当期作废，留存现金</option>
+              </select>
+            </label>
+            <label id="q-sdca-mode-wrap" hidden>
+              智能定投模式
+              <select id="q-sdca-mode">
+                <option value="ma_deviation">均线偏离（MA20 低吸加倍）</option>
+                <option value="valuation_percentile">指数估值分位（沪深300 PE）</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="q-mf-box" hidden>
+          <div class="row-3">
+            <label>
+              选股数量（Top N）
+              <input id="q-mf-topn" type="number" min="1" max="10" value="3">
+            </label>
+            <label>
+              调仓频率
+              <select id="q-mf-freq">
+                <option value="monthly">按月调仓</option>
+                <option value="weekly">按周调仓</option>
+              </select>
+            </label>
+            <label>
+              行业与市值中性化
+              <select id="q-mf-neutralize">
+                <option value="true">开启（推荐）</option>
+                <option value="false">关闭</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-3" style="margin-top: 8px;">
+            <label>
+              价值因子 (EP) 权重
+              <input id="q-mf-w-ep" type="number" step="0.1" min="0" max="1" value="0.4">
+            </label>
+            <label>
+              质量因子 (ROE) 权重
+              <input id="q-mf-w-roe" type="number" step="0.1" min="0" max="1" value="0.4">
+            </label>
+            <label>
+              低波因子 (20D) 权重
+              <input id="q-mf-w-vol" type="number" step="0.1" min="0" max="1" value="0.2">
+            </label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btn-quant-run" type="submit" class="btn primary">运行回测并生成报告</button>
+        </div>
+      </form>
+
+      <div id="quant-report-card" class="card" hidden>
+        <div class="section-head">
+          <div>
+            <h2 id="quant-report-title">回测报告</h2>
+            <p id="quant-report-sub" class="muted"></p>
+          </div>
+        </div>
+        <div id="quant-report-body"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>A 股因子实验室（V0.3 · PIT 财报与分组检验）</h2>
+            <p class="muted">严格按公告披露日与历史成分计算单因子覆盖率、Rank IC、ICIR 与 Q1–Q5 分组收益（剔除 ST / 停牌）</p>
+          </div>
+        </div>
+        <div class="row-3">
+          <label>
+            选择因子
+            <select id="fl-factor"></select>
+          </label>
+          <label>
+            前瞻持有期（交易日）
+            <input id="fl-fwd" type="number" min="3" max="60" value="10">
+          </label>
+          <label>
+            横截面中性化
+            <select id="fl-neutralize">
+              <option value="true">MAD去极值 + 行业/市值中性化</option>
+              <option value="false">仅 MAD去极值 + 标准化</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions" style="margin-top: 10px;">
+          <button id="btn-run-factor-lab" type="button" class="btn primary">运行单因子分组检验</button>
+        </div>
+        <div id="fl-result" style="margin-top: 12px;" hidden></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>历史回测记录（SQLite 持久化）</h2>
+          <span id="quant-runs-count" class="muted"></span>
+        </div>
+        <div id="quant-runs-list" class="rule-list"></div>
+      </div>
     </section>
 
     <section id="tab-settings" class="tab-panel" hidden>
@@ -130,6 +414,10 @@
         <label class="check">
           <input id="set-skip-digest-holidays" type="checkbox">
           周末及节假日休市时跳过定时每日简报（仅推送当日开市市场标的）
+        </label>
+        <label class="check">
+          <input id="set-push-action-advice" type="checkbox">
+          开启自选标的买卖提示自动推送（低位适合分批买入 / 高位慎追自动推 Bark）
         </label>
 
         <div class="holiday-section">
@@ -234,6 +522,7 @@
           市场
           <select id="item-market" required>
             <option value="cn">A股 / 场内ETF</option>
+            <option value="fund">场外基金 (公募)</option>
             <option value="hk">港股</option>
             <option value="us">美股 / 美股ETF</option>
             <option value="commodity">黄金 / 大宗商品</option>
@@ -242,7 +531,7 @@
         </label>
         <label>
           标的代码
-          <input id="item-symbol" type="text" placeholder="如 510300 / QQQ / GC=F / CNH=X" required>
+          <input id="item-symbol" type="text" placeholder="如 510300 / 110011 / QQQ / GC=F" required>
         </label>
       </div>
       <div class="row-2">
@@ -376,6 +665,128 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=10"></script>
+  <dialog id="holding-modal" class="modal">
+    <form id="holding-form" class="form-stack">
+      <div class="section-head">
+        <h2 id="holding-modal-title">记录买入（加入持仓监控）</h2>
+        <button id="btn-close-holding" type="button" class="btn ghost">关闭</button>
+      </div>
+      <input id="h-id" type="hidden">
+      <div class="row-2">
+        <label>
+          市场
+          <select id="h-market" required>
+            <option value="cn">A股 / 场内ETF</option>
+            <option value="fund">场外基金 (公募)</option>
+            <option value="hk">港股</option>
+            <option value="us">美股 / 美股ETF</option>
+            <option value="commodity">黄金 / 大宗商品</option>
+            <option value="fx">外汇汇率</option>
+          </select>
+        </label>
+        <label>
+          标的代码
+          <input id="h-symbol" type="text" placeholder="如 510300 / 110011 / 600519" required>
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          名称
+          <input id="h-name" type="text" placeholder="如 沪深300ETF">
+        </label>
+        <label>
+          买入日期（公募用于计算 7 天免惩罚费）
+          <input id="h-buy-date" type="date">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          买入成本价 / 净值
+          <input id="h-cost" type="number" step="any" min="0.0001" placeholder="如 4.05" required>
+        </label>
+        <label>
+          持有股数 / 份额
+          <input id="h-shares" type="number" step="any" min="0.01" placeholder="如 2000" required>
+        </label>
+      </div>
+      <div class="sub-head">持仓风控监控（留空则不启用对应提醒）</div>
+      <div class="row-3">
+        <label>
+          目标止盈 (+%)
+          <input id="h-tp" type="number" step="0.5" placeholder="如 15">
+        </label>
+        <label>
+          止损预警 (-%)
+          <input id="h-sl" type="number" step="0.5" placeholder="如 8">
+        </label>
+        <label>
+          移动止盈回撤 (%)
+          <input id="h-ts" type="number" step="0.5" placeholder="如 5">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          提醒冷却（分钟）
+          <input id="h-cooldown" type="number" min="5" value="120">
+        </label>
+        <label>
+          备注
+          <input id="h-notes" type="text" placeholder="如 定投底仓 / 网格持仓">
+        </label>
+      </div>
+      <label class="check">
+        <input id="h-enabled" type="checkbox" checked>
+        启用持仓 Bark 自动监控
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn primary">保存持仓</button>
+        <button id="btn-delete-holding" type="button" class="btn danger" hidden>删除持仓</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="holding-trade-modal" class="modal">
+    <form id="holding-trade-form" class="form-stack">
+      <div class="section-head">
+        <h2 id="ht-title">加仓 / 减仓</h2>
+        <button id="btn-close-ht" type="button" class="btn ghost">关闭</button>
+      </div>
+      <input id="ht-id" type="hidden">
+      <div class="row-2">
+        <label>
+          操作类型
+          <select id="ht-side">
+            <option value="buy">加仓买入（自动重算均价）</option>
+            <option value="sell">减仓 / 清仓卖出</option>
+          </select>
+        </label>
+        <label>
+          交易日期
+          <input id="ht-date" type="date">
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          成交价 / 净值
+          <input id="ht-price" type="number" step="any" min="0.0001" required>
+        </label>
+        <label>
+          变动股数 / 份额
+          <input id="ht-shares" type="number" step="any" min="0.01" required>
+        </label>
+      </div>
+      <label>
+        备注
+        <input id="ht-note" type="text" placeholder="如 回调加仓 / 达到目标减半">
+      </label>
+      <div class="actions">
+        <button type="submit" class="btn primary">确认记录</button>
+      </div>
+      <div class="sub-head">近期加减仓记录</div>
+      <div id="ht-txns-list"></div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

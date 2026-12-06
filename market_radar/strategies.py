@@ -334,6 +334,136 @@ def _pct_detail(bars, p, i):
     return f"近{years}年价格分位 {_fmt(pct[i], 1)}%（低位线 {_fmt(float(p['low']))}% / 高位线 {_fmt(float(p['high']))}%）"
 
 
+# --- 9. Smart DCA (MA deviation multiplier for public funds) ---
+
+
+def _smart_dca(bars, params, _start):
+    closes, _, _ = _cols(bars)
+    n = len(closes)
+    ma = ind.sma(closes, int(params["ma_period"]))
+    low_pct = float(params["low_pct"])
+    deep_pct = float(params["deep_pct"])
+    high_pct = float(params["high_pct"])
+
+    dca_double = [False] * n
+    dca_boost = [False] * n
+    dca_trim = [False] * n
+    prev_zone = "normal"
+
+    for i in range(n):
+        if ma[i] is None or ma[i] <= 0:
+            prev_zone = "normal"
+            continue
+        dev = (closes[i] / ma[i] - 1.0) * 100.0
+        if dev <= -deep_pct:
+            zone = "double"
+        elif dev <= -low_pct:
+            zone = "boost"
+        elif dev >= high_pct:
+            zone = "trim"
+        else:
+            zone = "normal"
+
+        if zone != prev_zone:
+            if zone == "double":
+                dca_double[i] = True
+            elif zone == "boost" and prev_zone != "double":
+                dca_boost[i] = True
+            elif zone == "trim":
+                dca_trim[i] = True
+        prev_zone = zone
+
+    return {"dca_double": dca_double, "dca_boost": dca_boost, "dca_trim": dca_trim}
+
+
+def _smart_dca_detail(bars, params, i):
+    closes, _, _ = _cols(bars)
+    period = int(params["ma_period"])
+    ma = ind.sma(closes, period)[i]
+    if ma is None or ma <= 0:
+        return f"净值 {_fmt(closes[i], 4)}"
+    dev = (closes[i] / ma - 1.0) * 100.0
+    if dev <= -float(params["deep_pct"]):
+        mult = "建议定投 2.0x（深度低吸）"
+    elif dev <= -float(params["low_pct"]):
+        mult = "建议定投 1.5x（低位加码）"
+    elif dev >= float(params["high_pct"]):
+        mult = "建议减投至 0.5x 或分批止盈"
+    else:
+        mult = "维持 1.0x 常规节奏"
+    return f"净值 {_fmt(closes[i], 4)}，偏离 MA{period}({_fmt(ma, 4)}) {dev:+.1f}% · {mult}"
+
+
+# --- 10. Fund drawdown dip-buy + trailing take-profit (with min hold period) ---
+
+
+def _fund_trailing_state(bars, params, start):
+    closes, _, _ = _cols(bars)
+    n = len(closes)
+    lookback = int(params["lookback"])
+    dip_pct = float(params["dip_pct"])
+    target_pct = float(params["target_pct"])
+    trail_pct = float(params["trail_pct"])
+    min_hold = int(params["min_hold_bars"])
+    stop_loss = float(params["stop_loss_pct"])
+
+    dd = ind.drawdown_from_high(closes, closes, lookback)
+    buys = [False] * n
+    sells = [False] * n
+    notes: dict[int, str] = {}
+
+    in_pos = False
+    entry_idx = 0
+    entry_price = 0.0
+    peak_price = 0.0
+    armed = False
+
+    for i in range(max(0, start), n):
+        c = closes[i]
+        if not in_pos:
+            if dd[i] is not None and dd[i] <= -dip_pct:
+                buys[i] = True
+                in_pos = True
+                entry_idx = i
+                entry_price = c
+                peak_price = c
+                armed = False
+                notes[i] = f"距近{lookback}日高点回撤 {dd[i]:.1f}%（≤ -{dip_pct:g}%），低吸建仓"
+        else:
+            if c > peak_price:
+                peak_price = c
+            held = i - entry_idx
+            gain = (c / entry_price - 1.0) * 100.0 if entry_price > 0 else 0.0
+            peak_gain = (peak_price / entry_price - 1.0) * 100.0 if entry_price > 0 else 0.0
+            if peak_gain >= target_pct:
+                armed = True
+            if held < min_hold:
+                continue
+            pullback = (c / peak_price - 1.0) * 100.0 if peak_price > 0 else 0.0
+            if armed and pullback <= -trail_pct:
+                sells[i] = True
+                in_pos = False
+                notes[i] = (
+                    f"持仓{held}交易日，收益 {gain:+.1f}%（最高 {peak_gain:+.1f}% 回落 {abs(pullback):.1f}%），移动止盈"
+                )
+            elif stop_loss > 0 and gain <= -stop_loss:
+                sells[i] = True
+                in_pos = False
+                notes[i] = f"持仓{held}交易日，亏损 {gain:.1f}%（≤ -{stop_loss:g}%），风控止损"
+
+    return buys, sells, notes
+
+
+def _fund_trailing(bars, params, start):
+    buys, sells, _ = _fund_trailing_state(bars, params, start)
+    return {"fund_buy": buys, "fund_sell": sells}
+
+
+def _fund_trailing_detail(bars, params, i, start=0):
+    _, _, notes = _fund_trailing_state(bars, params, start)
+    return notes.get(i, f"净值 {_fmt(bars[i].close, 4)}")
+
+
 MA_TYPES = [("sma", "简单均线 SMA"), ("ema", "指数均线 EMA")]
 
 TEMPLATES: dict[str, Template] = {
@@ -439,6 +569,39 @@ TEMPLATES: dict[str, Template] = {
             [SignalDef("enter_low", "进入低位区", "buy", "🧊"), SignalDef("enter_high", "进入高位区", "sell", "🔥")],
             _pct_zone, _pct_detail,
         ),
+        Template(
+            "smart_dca", "均线偏离·智能定投", "基金定投",
+            "专为场外基金/指数定投设计：相对长周期均线（如 250 日年线）跌破越多定投倍率越高（1.5x / 2.0x），大幅高于均线时提示减投或分批止盈。",
+            [
+                Param("ma_period", "均线周期（日）", 250, 60, 500, integer=True),
+                Param("low_pct", "1.5x 加大定投阈值（低于均线 %）", 5, 1, 40),
+                Param("deep_pct", "2.0x 加倍定投阈值（低于均线 %）", 15, 2, 60),
+                Param("high_pct", "高位减投/止盈阈值（高于均线 %）", 15, 5, 100),
+            ],
+            [
+                SignalDef("dca_double", "加倍定投 2.0x", "buy", "💎"),
+                SignalDef("dca_boost", "加大定投 1.5x", "buy", "🪙"),
+                SignalDef("dca_trim", "高位减投/止盈", "sell", "✂️"),
+            ],
+            _smart_dca, _smart_dca_detail,
+        ),
+        Template(
+            "fund_trailing", "基金回撤低吸·移动止盈", "基金波段",
+            "专为场外基金设计的低频波段：回撤低吸建仓，强制满最短持有天数（避开 7 天 1.5% 惩罚性赎回费），达到目标收益后从高点回落移动止盈。",
+            [
+                Param("lookback", "高点回看天数", 250, 30, 1250, integer=True),
+                Param("dip_pct", "回撤低吸阈值（%）", 12, 3, 60),
+                Param("target_pct", "启动移动止盈收益（%）", 15, 3, 150),
+                Param("trail_pct", "高点回落止盈幅度（%）", 5, 1, 30),
+                Param("min_hold_bars", "最短持有交易日（防7天1.5%费）", 7, 1, 60, integer=True),
+                Param("stop_loss_pct", "止损线（%，0=不止损）", 0, 0, 50),
+            ],
+            [
+                SignalDef("fund_buy", "回撤低吸建仓", "buy", "📥"),
+                SignalDef("fund_sell", "移动止盈离场", "sell", "🏆"),
+            ],
+            _fund_trailing, _fund_trailing_detail, stateful=True,
+        ),
     ]
 }
 
@@ -477,6 +640,8 @@ def normalize_params(template_key: str, raw: dict | None) -> dict:
         raise ValueError("快线周期必须小于慢线周期")
     if "low" in out and "high" in out and out["low"] >= out["high"]:
         raise ValueError("下限阈值必须小于上限阈值")
+    if template_key == "smart_dca" and out["low_pct"] >= out["deep_pct"]:
+        raise ValueError("1.5x 阈值必须小于 2.0x 深度低吸阈值")
     return out
 
 

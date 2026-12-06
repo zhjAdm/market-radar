@@ -22,7 +22,13 @@ from .providers import MARKETS, Quote, compute_percentile, fetch_bars, fetch_quo
 from .recommend import (
     DISCOVERY_CATEGORIES,
     DISCOVERY_UNIVERSE,
+    FUND_ROTATION_UNIVERSE,
+    advise_holding_action,
+    advise_watchlist_action,
+    evaluate_fund_metrics,
+    format_fund_rotation_push,
     format_recommendations_push,
+    rank_fund_rotation,
     score_item,
 )
 from .strategies import TEMPLATES, live_signals
@@ -40,6 +46,11 @@ def _in_regular_hours(market: str, now_dt: datetime) -> bool:
         if wd >= 5:
             return False
         return (915 <= hhmm <= 1135) or (1255 <= hhmm <= 1505)
+    if market == "fund":
+        if wd >= 5:
+            return False
+        # Intraday estimate (09:30-15:10) + evening official NAV publish window (20:00-22:30).
+        return (930 <= hhmm <= 1510) or (2000 <= hhmm <= 2230)
     if market == "hk":
         if wd >= 5:
             return False
@@ -419,6 +430,44 @@ def evaluate_rules(
 def snapshot_line(snap: dict) -> str:
     if not snap:
         return ""
+    if snap.get("close_only"):
+        lines = []
+        row1 = []
+        if snap.get("trend"):
+            row1.append(f"趋势 {snap['trend']}")
+        if snap.get("dca_label"):
+            dev_txt = f"({snap['ma250_dev']:+.1f}%)" if snap.get("ma250_dev") is not None else ""
+            row1.append(f"定投 {snap['dca_label']}{dev_txt}")
+        if row1:
+            lines.append(" · ".join(row1))
+
+        row2 = []
+        if snap.get("ret_20d") is not None:
+            row2.append(f"近20日 {snap['ret_20d']:+.2f}%")
+        if snap.get("ret_60d") is not None:
+            row2.append(f"近60日 {snap['ret_60d']:+.2f}%")
+        if snap.get("ret_250d") is not None:
+            row2.append(f"近1年 {snap['ret_250d']:+.2f}%")
+        if row2:
+            lines.append(" · ".join(row2))
+
+        row3 = []
+        if snap.get("drawdown_52w") is not None:
+            row3.append(f"距52周高 {snap['drawdown_52w']:.2f}%")
+        if snap.get("max_dd_1y") is not None:
+            row3.append(f"1年最大回撤 {snap['max_dd_1y']:.2f}%")
+        if row3:
+            lines.append(" · ".join(row3))
+
+        row4 = []
+        if snap.get("ann_vol_1y") is not None:
+            row4.append(f"年化波动 {snap['ann_vol_1y']:.1f}%")
+        if snap.get("sharpe_1y") is not None:
+            row4.append(f"夏普 {snap['sharpe_1y']:.2f}")
+        if row4:
+            lines.append(" · ".join(row4))
+        return "\n".join(lines)
+
     lines = []
 
     row1 = []
@@ -538,6 +587,9 @@ class RadarEngine:
         self.last_recommendations: list[dict] = []
         self.last_rec_at: float = 0.0
         self._rec_lock = asyncio.Lock()
+        self.last_fund_rotation: dict = {"defensive_mode": False, "advice": "", "items": []}
+        self.last_fund_rot_at: float = 0.0
+        self._fund_rot_lock = asyncio.Lock()
         self._holiday_sync_lock = asyncio.Lock()
         self._last_holiday_attempt_at: float = 0.0
 
@@ -716,7 +768,7 @@ class RadarEngine:
                 merged = merge_live_bar(cached, quote)
                 if quote.percentile is None and len(merged) >= 10:
                     quote.percentile = compute_percentile(quote.price, [b.close for b in merged[-1250:]])
-                snap_val = indicators.snapshot(merged) if merged else {}
+                snap_val = indicators.snapshot(merged, close_only=(item["market"] == "fund")) if merged else {}
                 bars_cache[key] = (merged, snap_val)
 
             bars, snap = bars_cache[key]
@@ -758,8 +810,270 @@ class RadarEngine:
                     item, label, quote, bars, snap, u_settings, user_id=item_uid
                 )
 
+            # Actionable buy/avoid signal push for watchlist (controlled by push_action_advice setting)
+            w_adv = advise_watchlist_action(quote.percentile, snap, quote.change_pct)
+            w_rule = w_adv.get("push_rule")
+            if (
+                u_settings.get("push_action_advice")
+                and w_rule
+                and self.store.can_notify(item["id"], w_rule, max(240, int(item["cooldown_minutes"])))
+            ):
+                group = "买入提示" if w_rule == "action_buy" else "高位提示"
+                title = f"{w_adv['label']} · {_clean_name(label)}"
+                body = f"现价 {quote.price} ({quote.change_pct:+.2f}%) · 标的 {item['symbol']}\n{w_adv['reason']}"
+                delivered, err_text = await self._deliver(
+                    u_settings, title=title, body=body, group=group, level="timeSensitive"
+                )
+                self.store.mark_notified(item["id"], w_rule)
+                self.store.record_history(
+                    kind=group,
+                    title=title,
+                    body=body,
+                    delivered=delivered,
+                    error=err_text,
+                    item_id=item["id"],
+                    symbol=item["symbol"],
+                    name=_clean_name(label),
+                    user_id=item_uid,
+                )
+                triggered += 1
+
+        # Monitor user holdings (purchased positions): take-profit, stop-loss, trailing-stop, fund 7-day free, high-sell, low-add
+        holdings = (
+            self.store.list_holdings(user_id=user_id)
+            if user_id is not None
+            else self.store.list_holdings(active_users_only=True)
+        )
+        h_checked, h_triggered, h_errors = await self._refresh_holdings_inner(
+            holdings,
+            quote_cache=quote_cache,
+            bars_cache=bars_cache,
+            get_user_settings=_get_user_settings,
+            force=force,
+            now_dt=now_dt,
+            markets=markets,
+            respect_hours=respect_hours,
+            respect_holidays=respect_holidays,
+            custom_holidays=custom_holidays,
+            synced_holidays=synced_holidays,
+        )
+        checked += h_checked
+        triggered += h_triggered
+        errors += h_errors
+
         self.last_run_at = time.time()
         return {"checked": checked, "triggered": triggered, "errors": errors}
+
+    async def refresh_holdings(
+        self,
+        *,
+        user_id: int | None = None,
+        force: bool = True,
+        now_dt: datetime | None = None,
+    ) -> dict:
+        """Refresh quotes and evaluate alerts strictly for holdings."""
+        async with self._lock:
+            sys_settings = self.store.get_system_settings()
+            now_dt = now_dt or datetime.now(self.tz)
+            holdings = (
+                self.store.list_holdings(user_id=user_id)
+                if user_id is not None
+                else self.store.list_holdings(active_users_only=True)
+            )
+            u_cache: dict[int, dict] = {}
+
+            def _get_u(uid: int) -> dict:
+                if uid not in u_cache:
+                    u_cache[uid] = self.store.get_settings(self.config.default_bark_url, user_id=uid)
+                return u_cache[uid]
+
+            checked, triggered, errors = await self._refresh_holdings_inner(
+                holdings,
+                quote_cache={},
+                bars_cache={},
+                get_user_settings=_get_u,
+                force=force,
+                now_dt=now_dt,
+                markets=None,
+                respect_hours=bool(sys_settings.get("respect_market_hours", True)),
+                respect_holidays=bool(sys_settings.get("respect_holidays", True)),
+                custom_holidays=sys_settings.get("custom_holidays"),
+                synced_holidays=self.store.get_synced_holidays(),
+            )
+            return {"checked": checked, "triggered": triggered, "errors": errors}
+
+    async def _refresh_holdings_inner(
+        self,
+        holdings: list[dict],
+        *,
+        quote_cache: dict[tuple[str, str], tuple[Quote | None, str]],
+        bars_cache: dict[tuple[str, str], tuple[list, dict]],
+        get_user_settings,
+        force: bool,
+        now_dt: datetime,
+        markets: set[str] | None,
+        respect_hours: bool,
+        respect_holidays: bool,
+        custom_holidays,
+        synced_holidays,
+    ) -> tuple[int, int, int]:
+        checked = triggered = errors = 0
+        for h in holdings:
+            if not h.get("enabled") or float(h.get("shares") or 0) <= 0:
+                continue
+            if markets is not None and h["market"] not in markets:
+                continue
+            if not force:
+                if respect_hours:
+                    if not is_market_open(
+                        h["market"],
+                        now_dt,
+                        custom_holidays=custom_holidays,
+                        respect_holidays=respect_holidays,
+                        synced_holidays=synced_holidays,
+                    ):
+                        continue
+                elif respect_holidays:
+                    trade_day = market_trade_date(h["market"], now_dt)
+                    if get_holiday_name(h["market"], trade_day, custom_holidays, synced_holidays) is not None:
+                        continue
+            checked += 1
+            key = (h["symbol"].upper(), h["market"])
+            if key not in quote_cache:
+                try:
+                    q = await self.fetcher(self.client, h["symbol"], h["market"])
+                    quote_cache[key] = (q, "")
+                except Exception as exc:
+                    quote_cache[key] = (None, f"{type(exc).__name__}: {exc}")
+
+            quote, err_msg = quote_cache[key]
+            if quote is None:
+                errors += 1
+                self.store.update_holding_quote(h["id"], error=err_msg)
+                continue
+
+            if key not in bars_cache:
+                try:
+                    cached = await self.history.get_bars(h["symbol"], h["market"])
+                except Exception:
+                    cached = []
+                merged = merge_live_bar(cached, quote)
+                if quote.percentile is None and len(merged) >= 10:
+                    quote.percentile = compute_percentile(quote.price, [b.close for b in merged[-1250:]])
+                snap_val = indicators.snapshot(merged, close_only=(h["market"] == "fund")) if merged else {}
+                bars_cache[key] = (merged, snap_val)
+
+            _, h_snap = bars_cache[key]
+
+            self.store.update_holding_quote(
+                h["id"],
+                price=quote.price,
+                change_pct=quote.change_pct,
+                percentile=quote.percentile,
+                indicators_json=json.dumps(h_snap, ensure_ascii=False) if h_snap else "",
+                name=quote.name,
+                currency=quote.currency,
+            )
+            updated = self.store.get_holding(h["id"])
+            if not updated:
+                continue
+
+            h_uid = int(updated.get("user_id") or 1)
+            u_settings = get_user_settings(h_uid)
+            label = _clean_name(updated["name"] or updated["symbol"])
+            pnl_pct = updated.get("pnl_pct")
+            pnl_amt = updated.get("pnl_amount")
+            dd_peak = updated.get("drawdown_from_peak_pct")
+            cooldown = int(updated.get("cooldown_minutes") or 120)
+
+            h_alerts: list[tuple[str, str, str, str, int]] = []
+            if pnl_pct is not None and updated.get("take_profit_pct") is not None:
+                tp = float(updated["take_profit_pct"])
+                if pnl_pct >= tp:
+                    h_alerts.append((
+                        "take_profit",
+                        "持仓止盈",
+                        f"🎯 {label} 达到止盈目标 (+{pnl_pct:.2f}%)",
+                        f"现价 {quote.price} · 成本 {updated['avg_cost']} · 持有 {updated['shares']} 份\n"
+                        f"当前浮盈 {pnl_amt:+.2f}（目标止盈 +{tp:.1f}%），可考虑分批止盈。",
+                        cooldown,
+                    ))
+            if pnl_pct is not None and updated.get("stop_loss_pct") is not None:
+                sl = abs(float(updated["stop_loss_pct"]))
+                if pnl_pct <= -sl:
+                    h_alerts.append((
+                        "stop_loss",
+                        "持仓止损",
+                        f"🛑 {label} 触及止损线 ({pnl_pct:.2f}%)",
+                        f"现价 {quote.price} · 成本 {updated['avg_cost']} · 持有 {updated['shares']} 份\n"
+                        f"当前浮亏 {pnl_amt:+.2f}（止损阈值 -{sl:.1f}%），请及时复核风险。",
+                        cooldown,
+                    ))
+            if (
+                dd_peak is not None
+                and updated.get("trailing_stop_pct") is not None
+                and updated.get("peak_price")
+                and float(updated["peak_price"]) > float(updated["avg_cost"])
+            ):
+                ts = abs(float(updated["trailing_stop_pct"]))
+                if dd_peak >= ts:
+                    h_alerts.append((
+                        "trailing_stop",
+                        "移动止盈",
+                        f"📉 {label} 触发移动止盈（回撤 {dd_peak:.2f}%）",
+                        f"现价 {quote.price} · 买入后高点 {updated['peak_price']} · 成本 {updated['avg_cost']}\n"
+                        f"当前浮盈 {pnl_pct:+.2f}%（{pnl_amt:+.2f}），已超过回撤阈值 {ts:.1f}%。",
+                        cooldown,
+                    ))
+            if updated.get("fund_7d_free"):
+                h_alerts.append((
+                    "fund_7d_free",
+                    "持仓提醒",
+                    f"✅ {label} 持有已满 7 天（免 1.5% 惩罚费）",
+                    f"买入日 {updated['buy_date']}（已持有 {updated['holding_days']} 自然日）\n"
+                    f"现净值 {quote.price} · 成本 {updated['avg_cost']} · 浮盈 {pnl_pct:+.2f}%",
+                    365 * 24 * 60,  # once-only reminder
+                ))
+
+            # Market-driven buy-add / high-sell advice push (when not already covered by hard rules)
+            h_adv = advise_holding_action(updated, updated.get("last_percentile"), h_snap)
+            if h_adv.get("push_rule") == "advice_high_sell":
+                h_alerts.append((
+                    "advice_high_sell",
+                    "持仓止盈",
+                    f"🔴 {label} 高位超买可考虑分批止盈",
+                    f"现价 {quote.price} · 成本 {updated['avg_cost']} · 浮盈 {pnl_pct:+.2f}%\n{h_adv['reason']}",
+                    max(240, cooldown),
+                ))
+            elif h_adv.get("push_rule") == "advice_low_add":
+                h_alerts.append((
+                    "advice_low_add",
+                    "持仓补仓",
+                    f"🟢 {label} 低位超卖可考虑分批补仓",
+                    f"现价 {quote.price} · 成本 {updated['avg_cost']} · 浮亏 {pnl_pct:+.2f}%\n{h_adv['reason']}",
+                    max(240, cooldown),
+                ))
+
+            for rule_key, group, title, body, cd in h_alerts:
+                if not self.store.can_alert_holding(updated["id"], rule_key, cd):
+                    continue
+                delivered, err_text = await self._deliver(
+                    u_settings, title=title, body=body, group=group, level="timeSensitive"
+                )
+                self.store.mark_holding_alerted(updated["id"], rule_key)
+                self.store.record_history(
+                    kind=group,
+                    title=title,
+                    body=body,
+                    delivered=delivered,
+                    error=err_text,
+                    symbol=updated["symbol"],
+                    name=label,
+                    user_id=h_uid,
+                )
+                triggered += 1
+
+        return checked, triggered, errors
 
     async def _run_strategies(
         self, item, label, quote: Quote, bars, snap, settings, *, user_id: int = 1
@@ -1005,4 +1319,84 @@ class RadarEngine:
         )
         return self.store.record_history(
             kind="机会推荐", title=title, body=body, delivered=True, user_id=uid
+        )
+
+    def get_cached_fund_rotation(self, *, user_id: int = 1) -> dict:
+        return {
+            "scanned_at": self.last_fund_rot_at,
+            "universe_size": len(FUND_ROTATION_UNIVERSE),
+            "defensive_mode": self.last_fund_rotation.get("defensive_mode", False),
+            "advice": self.last_fund_rotation.get("advice", ""),
+            "items": self._annotate_in_watchlist(
+                self.last_fund_rotation.get("items") or [], user_id=user_id
+            ),
+        }
+
+    async def scan_fund_rotation(self, force: bool = False, *, user_id: int = 1) -> dict:
+        async with self._fund_rot_lock:
+            now = time.time()
+            if not force and self.last_fund_rotation.get("items") and (now - self.last_fund_rot_at) < 900:
+                return self.get_cached_fund_rotation(user_id=user_id)
+
+            sem = asyncio.Semaphore(4)
+
+            async def _eval_fund(cand: dict) -> dict:
+                async with sem:
+                    row = {
+                        "symbol": cand["symbol"],
+                        "market": "fund",
+                        "name": cand["name"],
+                        "role": cand["role"],
+                        "defensive": bool(cand.get("defensive")),
+                        "price": None,
+                        "change_pct": None,
+                        "percentile": None,
+                        "ret_20d": None,
+                        "ret_60d": None,
+                        "vol_20d": None,
+                        "momentum_score": None,
+                        "above_ma20": None,
+                        "ma250_dev": None,
+                        "dca_mult": 1.0,
+                        "dca_label": "常规 1.0x",
+                        "error": "",
+                    }
+                    try:
+                        quote = await self.fetcher(self.client, cand["symbol"], "fund")
+                        bars = await self.history.get_bars(cand["symbol"], "fund")
+                        eff_bars = merge_live_bar(bars, quote) if bars else []
+                        closes = [b.close for b in eff_bars]
+                        metrics = evaluate_fund_metrics(closes)
+                        row.update(metrics)
+                        row["price"] = quote.price
+                        row["change_pct"] = quote.change_pct
+                        row["percentile"] = compute_percentile(quote.price, closes[-1250:]) if closes else None
+                    except Exception as exc:
+                        row["error"] = str(exc)
+                    return row
+
+            rows = await asyncio.gather(*(_eval_fund(c) for c in FUND_ROTATION_UNIVERSE))
+            self.last_fund_rotation = rank_fund_rotation(rows, top_n=2)
+            self.last_fund_rot_at = time.time()
+            return self.get_cached_fund_rotation(user_id=user_id)
+
+    async def push_fund_rotation(self, *, user_id: int = 1) -> dict:
+        uid = int(user_id)
+        settings = self.store.get_settings(self.config.default_bark_url, user_id=uid)
+        bark_url = settings.get("bark_url", "")
+        if not bark_url:
+            raise ValueError("尚未配置 Bark 推送地址")
+        data = await self.scan_fund_rotation(force=False, user_id=uid)
+        title, body = format_fund_rotation_push(data)
+        await self.notifier.send(
+            bark_url,
+            title=title,
+            body=body,
+            group="基金轮动",
+            level="active",
+            sound=settings.get("bark_sound", "minuet"),
+            icon=settings.get("bark_icon", ""),
+        )
+        return self.store.record_history(
+            kind="基金轮动", title=title, body=body, delivered=True, user_id=uid
         )

@@ -1,0 +1,115 @@
+"""Domestic quantitative research engine package (V0.1a + V0.1b)."""
+
+from .api import build_quant_router
+from .data import (
+    CONTROLLED_SAMPLE_UNIVERSE,
+    DEFAULT_REAL_ETF_POOL,
+    QualityCheckResult,
+    SnapshotStore,
+    build_controlled_sample_snapshot,
+    fetch_and_freeze_real_etf_snapshot,
+    fetch_unadjusted_cn_bars,
+    snapshot_from_dict,
+    snapshot_to_dict,
+    validate_snapshot,
+)
+from .engine import BacktestEngine, CalendarService, MarketDataSnapshot, RunConfig, RunReport, compute_xirr
+from .executors import AShareExecutor, EtfExecutor, FundExecutor
+from .ledger import Ledger
+from .models import (
+    AssetClass,
+    Board,
+    CN_TZ,
+    CashLedgerEntry,
+    CashState,
+    CorporateAction,
+    CorporateActionType,
+    D,
+    DailyBar,
+    DividendMode,
+    ExternalCashFlow,
+    Fill,
+    FillPriceMode,
+    FundAppStatus,
+    FundApplication,
+    FundNavRecord,
+    Instrument,
+    InstrumentStatus,
+    Order,
+    OrderSide,
+    OrderStatus,
+    PortfolioNav,
+    PositionLot,
+    Signal,
+    ValuationBasis,
+)
+from .repository import QuantRepository, render_markdown_report
+from .rules import ResolvedRule, RuleResolver, TradeRule, default_china_rules
+from .strategies_v01 import StrategyPlan, build_buy_and_hold_plan, build_regular_dca_plan
+from .v02_rotation import EtfRotationConfig, run_etf_rotation_with_benchmark
+from .v02_smart_dca import SmartDcaConfig, run_smart_dca_with_benchmark
+from .v02_valuation import (
+    IndexValuationRecord,
+    ValuationSummary,
+    build_controlled_index_valuations,
+    build_v02_etf_rotation_snapshot,
+    compute_valuation_summary,
+)
+from .v03_factors import (
+    FACTOR_REGISTRY,
+    FactorDefinition,
+    FundamentalRecord,
+    IndexMemberRecord,
+    MultiFactorConfig,
+    build_v03_ashare_multifactor_bundle,
+    evaluate_factor_lab,
+    neutralize_industry_and_size,
+    pit_fundamental,
+    pit_index_members,
+    run_multifactor_selection_with_benchmark,
+    spearman_rank_ic,
+    winsorize_mad,
+    zscore_standardize,
+)
+
+__all__ = [
+    "AShareExecutor",
+    "AssetClass",
+    "BacktestEngine",
+    "Board",
+    "CN_TZ",
+    "CalendarService",
+    "CashLedgerEntry",
+    "CashState",
+    "CorporateAction",
+    "CorporateActionType",
+    "D",
+    "DailyBar",
+    "DividendMode",
+    "EtfExecutor",
+    "ExternalCashFlow",
+    "Fill",
+    "FillPriceMode",
+    "FundAppStatus",
+    "FundApplication",
+    "FundExecutor",
+    "FundNavRecord",
+    "Instrument",
+    "InstrumentStatus",
+    "Ledger",
+    "MarketDataSnapshot",
+    "Order",
+    "OrderSide",
+    "OrderStatus",
+    "PortfolioNav",
+    "PositionLot",
+    "ResolvedRule",
+    "RuleResolver",
+    "RunConfig",
+    "RunReport",
+    "Signal",
+    "TradeRule",
+    "ValuationBasis",
+    "compute_xirr",
+    "default_china_rules",
+]

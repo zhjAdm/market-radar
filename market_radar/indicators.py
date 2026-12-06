@@ -304,8 +304,12 @@ def cross_below(a: Series, b) -> list[bool]:
     return out
 
 
-def snapshot(bars: list) -> dict:
-    """Latest-bar indicator dashboard used by the UI and push messages."""
+def snapshot(bars: list, *, close_only: bool = False) -> dict:
+    """Latest-bar indicator dashboard used by the UI and push messages.
+
+    When ``close_only=True`` (e.g. off-exchange public funds with only daily NAV),
+    high/low-dependent indicators (ATR, KDJ, ADX) are omitted to avoid distortion.
+    """
     if len(bars) < 30:
         return {}
     closes = [b.close for b in bars]
@@ -321,9 +325,9 @@ def snapshot(bars: list) -> dict:
     ma20, ma60, ma120 = last(sma(closes, 20), 4), last(sma(closes, 60), 4), last(sma(closes, 120), 4)
     dif, dea, hist = macd(closes)
     _, up, lo = bollinger(closes)
-    atr14 = last(atr(highs, lows, closes, 14), 4)
-    k, d, j = kdj(highs, lows, closes)
-    _, _, adx14 = adx(highs, lows, closes)
+    atr14 = None if close_only else last(atr(highs, lows, closes, 14), 4)
+    k, d, j = ([None], [None], [None]) if close_only else kdj(highs, lows, closes)
+    _, _, adx14 = ([None], [None], [None]) if close_only else adx(highs, lows, closes)
 
     trend = "震荡"
     if ma20 and ma60:
@@ -338,9 +342,64 @@ def snapshot(bars: list) -> dict:
     if up[-1] is not None and lo[-1] is not None and up[-1] > lo[-1]:
         pct_b = round((c - lo[-1]) / (up[-1] - lo[-1]) * 100.0, 1)
 
+    ret_20d = round((c / closes[-21] - 1.0) * 100.0, 2) if len(closes) >= 21 and closes[-21] > 0 else None
+    ret_60d = round((c / closes[-61] - 1.0) * 100.0, 2) if len(closes) >= 61 and closes[-61] > 0 else None
+    ret_250d = round((c / closes[-251] - 1.0) * 100.0, 2) if len(closes) >= 251 and closes[-251] > 0 else None
+
+    ma250_dev = None
+    dca_label = None
+    if len(closes) >= 120:
+        win = closes[-250:] if len(closes) >= 250 else closes[-120:]
+        ma_long = sum(win) / len(win)
+        if ma_long > 0:
+            dev = (c / ma_long - 1.0) * 100.0
+            ma250_dev = round(dev, 1)
+            if dev <= -15.0:
+                dca_label = "加倍 2.0x"
+            elif dev <= -5.0:
+                dca_label = "加大 1.5x"
+            elif dev >= 15.0:
+                dca_label = "减投 0.5x"
+            else:
+                dca_label = "常规 1.0x"
+
+    # 1-year fund risk metrics: max drawdown, annualized volatility, Sharpe ratio (rf=2.0%).
+    win_1y = closes[-250:] if len(closes) >= 60 else closes
+    max_dd_1y = None
+    ann_vol_1y = None
+    sharpe_1y = None
+    if len(win_1y) >= 30:
+        peak = 0.0
+        mdd = 0.0
+        for v in win_1y:
+            if v > peak:
+                peak = v
+            if peak > 0:
+                dd_v = (v / peak - 1.0) * 100.0
+                if dd_v < mdd:
+                    mdd = dd_v
+        max_dd_1y = round(mdd, 2)
+
+        d_rets = [
+            (win_1y[i] / win_1y[i - 1] - 1.0)
+            for i in range(1, len(win_1y))
+            if win_1y[i - 1] > 0
+        ]
+        if len(d_rets) >= 20:
+            mean_r = sum(d_rets) / len(d_rets)
+            var_r = sum((r - mean_r) ** 2 for r in d_rets) / (len(d_rets) - 1)
+            vol = math.sqrt(var_r) * math.sqrt(252.0) * 100.0
+            ann_vol_1y = round(vol, 1)
+            if vol > 0.1 and win_1y[0] > 0:
+                years = (len(win_1y) - 1) / 252.0
+                if years >= 0.25:
+                    ann_ret = ((win_1y[-1] / win_1y[0]) ** (1.0 / years) - 1.0) * 100.0
+                    sharpe_1y = round((ann_ret - 2.0) / vol, 2)
+
     return {
         "date": bars[-1].date,
         "close": c,
+        "close_only": bool(close_only),
         "ma20": ma20,
         "ma60": ma60,
         "ma120": ma120,
@@ -359,6 +418,14 @@ def snapshot(bars: list) -> dict:
         "adx14": last(adx14, 1),
         "hv20": last(historical_volatility(closes, 20), 1),
         "drawdown_52w": last(drawdown_from_high(closes, highs, 250), 2),
+        "ret_20d": ret_20d,
+        "ret_60d": ret_60d,
+        "ret_250d": ret_250d,
+        "ma250_dev": ma250_dev,
+        "dca_label": dca_label,
+        "max_dd_1y": max_dd_1y,
+        "ann_vol_1y": ann_vol_1y,
+        "sharpe_1y": sharpe_1y,
         "high_20": max(highs[-21:-1]) if len(highs) > 21 else None,
         "low_20": min(lows[-21:-1]) if len(lows) > 21 else None,
         "vol_ratio": last(volume_ratio(vols, 5), 2) if any(vols[-6:]) else None,

@@ -19,7 +19,15 @@ from .config import Config
 from .engine import RadarEngine, market_status
 from .holidays import fetch_online_holidays, upcoming_holidays
 from .providers import MARKETS, PRESETS, fetch_bars, fetch_quote
-from .recommend import score_item
+from .quant import (
+    QuantRepository,
+    SnapshotStore,
+    build_controlled_sample_snapshot,
+    build_quant_router,
+    build_v02_etf_rotation_snapshot,
+    build_v03_ashare_multifactor_bundle,
+)
+from .recommend import advise_holding_action, advise_watchlist_action, score_item
 from .store import Store
 from .strategies import TEMPLATES, describe_rule, normalize_params, public_templates
 
@@ -82,6 +90,18 @@ def create_app(
         app.state.config = config
         app.state.store = store
         app.state.engine = engine
+        quant_snapshots = SnapshotStore(config.data_dir / "snapshots")
+        existing_snaps = {s["snapshot_id"] for s in quant_snapshots.list_snapshots()}
+        if "v01b_controlled_sample_2026q2" not in existing_snaps:
+            quant_snapshots.save(build_controlled_sample_snapshot(), overwrite=True)
+        if "v02_etf_rotation_sample_2026h1" not in existing_snaps:
+            quant_snapshots.save(build_v02_etf_rotation_snapshot(), overwrite=True)
+        if "v03_ashare_multifactor_sample_2026h1" not in existing_snaps:
+            v3_snap, _, _ = build_v03_ashare_multifactor_bundle()
+            quant_snapshots.save(v3_snap, overwrite=True)
+        quant_repo = QuantRepository(config.data_dir / "quant.db")
+        app.state.quant_snapshots = quant_snapshots
+        app.state.quant_repo = quant_repo
         if worker:
             engine.start()
         try:
@@ -90,6 +110,7 @@ def create_app(
             await engine.stop()
             if owned_client:
                 await client.aclose()
+            quant_repo.close()
             store.close()
 
     app = FastAPI(
@@ -245,10 +266,21 @@ def create_app(
                 snap = json.loads(it.get("last_indicators") or "{}")
             except ValueError:
                 snap = {}
-            it["recommendation"] = score_item(
-                it.get("last_percentile"), snap, it.get("last_change_pct")
+            rec = score_item(it.get("last_percentile"), snap, it.get("last_change_pct"))
+            it["recommendation"] = rec
+            it["action_advice"] = advise_watchlist_action(
+                it.get("last_percentile"), snap, it.get("last_change_pct"), rec
             )
         return items
+
+    def _enrich_holdings(holdings: list[dict]) -> list[dict]:
+        for h in holdings:
+            try:
+                snap = json.loads(h.get("last_indicators") or "{}")
+            except ValueError:
+                snap = {}
+            h["action_advice"] = advise_holding_action(h, h.get("last_percentile"), snap)
+        return holdings
 
     def _holiday_view(store: Store, engine: RadarEngine, settings: dict) -> dict:
         now_dt = datetime.now(engine.tz)
@@ -276,6 +308,28 @@ def create_app(
             "holiday_sync": store.get_holiday_sync_meta(),
         }
 
+    def _holdings_summary(holdings: list[dict]) -> dict:
+        active = [h for h in holdings if float(h.get("shares") or 0) > 0]
+        total_cost = round(sum(float(h.get("cost_amount") or 0) for h in active), 2)
+        valued = [h for h in active if h.get("market_value") is not None]
+        if valued:
+            total_val = round(sum(float(h["market_value"]) for h in valued), 2)
+            valued_cost = round(sum(float(h.get("cost_amount") or 0) for h in valued), 2)
+            total_pnl = round(total_val - valued_cost, 2)
+            total_pnl_pct = round((total_pnl / valued_cost) * 100.0, 2) if valued_cost > 0 else 0.0
+        else:
+            total_val = None
+            total_pnl = None
+            total_pnl_pct = None
+        return {
+            "count": len(holdings),
+            "active_count": len(active),
+            "total_cost": total_cost,
+            "total_value": total_val,
+            "total_pnl": total_pnl,
+            "total_pnl_pct": total_pnl_pct,
+        }
+
     @app.get("/api/state")
     async def get_state(request: Request):
         user = require_auth(request)
@@ -283,6 +337,7 @@ def create_app(
         store: Store = app.state.store
         engine: RadarEngine = app.state.engine
         settings = store.get_settings(config.default_bark_url, user_id=uid)
+        holdings = _enrich_holdings(store.list_holdings(user_id=uid))
         return {
             "version": __version__,
             "auth_required": store.auth_required(config.admin_password),
@@ -295,9 +350,91 @@ def create_app(
             "templates": public_templates(),
             "settings": settings,
             "items": _enrich_items(store.list_items(user_id=uid)),
+            "holdings": holdings,
+            "holdings_summary": _holdings_summary(holdings),
             "rules": _rules_public(store.list_rules(user_id=uid)),
             "history": store.list_history(80, user_id=uid),
         }
+
+    # --- Holdings (My Purchased Positions) ---
+
+    @app.get("/api/holdings")
+    async def list_holdings(request: Request):
+        user = require_auth(request)
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        return {"holdings": holdings, "summary": _holdings_summary(holdings)}
+
+    @app.post("/api/holdings")
+    async def create_holding(request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            holding = app.state.store.create_holding(body, user_id=user["id"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        # Fetch fresh quote immediately if price missing
+        if holding.get("last_price") is None:
+            try:
+                await app.state.engine.refresh_holdings(user_id=user["id"], force=True)
+                holding = app.state.store.get_holding(holding["id"], user_id=user["id"]) or holding
+            except Exception:
+                pass
+        holdings = app.state.store.list_holdings(user_id=user["id"])
+        return {"ok": True, "holding": holding, "summary": _holdings_summary(holdings)}
+
+    @app.put("/api/holdings/{holding_id}")
+    async def update_holding(holding_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            holding = app.state.store.update_holding(holding_id, body, user_id=user["id"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not holding:
+            raise HTTPException(404, "持仓记录不存在")
+        holdings = app.state.store.list_holdings(user_id=user["id"])
+        return {"ok": True, "holding": holding, "summary": _holdings_summary(holdings)}
+
+    @app.post("/api/holdings/{holding_id}/trade")
+    async def trade_holding(holding_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            holding = app.state.store.trade_holding(
+                holding_id,
+                side=str(body.get("side") or "buy"),
+                shares=float(body.get("shares") or 0),
+                price=float(body.get("price") or 0),
+                txn_date=str(body.get("txn_date") or ""),
+                note=str(body.get("note") or ""),
+                user_id=user["id"],
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        holdings = app.state.store.list_holdings(user_id=user["id"])
+        return {"ok": True, "holding": holding, "summary": _holdings_summary(holdings)}
+
+    @app.get("/api/holdings/{holding_id}/txns")
+    async def list_holding_txns(holding_id: int, request: Request):
+        user = require_auth(request)
+        txns = app.state.store.list_holding_txns(holding_id, user_id=user["id"])
+        return {"txns": txns}
+
+    @app.delete("/api/holdings/{holding_id}")
+    async def delete_holding(holding_id: int, request: Request):
+        user = require_auth(request)
+        ok = app.state.store.delete_holding(holding_id, user_id=user["id"])
+        if not ok:
+            raise HTTPException(404, "持仓记录不存在")
+        holdings = app.state.store.list_holdings(user_id=user["id"])
+        return {"ok": True, "summary": _holdings_summary(holdings)}
+
+    @app.post("/api/holdings/refresh")
+    async def refresh_holdings_now(request: Request):
+        user = require_auth(request)
+        res = await app.state.engine.refresh_holdings(user_id=user["id"], force=True)
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        return {"ok": True, "result": res, "holdings": holdings, "summary": _holdings_summary(holdings)}
 
     @app.post("/api/holidays/sync")
     async def sync_holidays_now(request: Request):
@@ -466,6 +603,25 @@ def create_app(
         except Exception as exc:
             raise HTTPException(400, f"推送推荐失败：{exc}") from None
 
+    @app.get("/api/fund-rotation")
+    async def get_fund_rotation(request: Request):
+        user = require_auth(request)
+        return app.state.engine.get_cached_fund_rotation(user_id=user["id"])
+
+    @app.post("/api/fund-rotation/scan")
+    async def scan_fund_rotation(request: Request):
+        user = require_auth(request)
+        return await app.state.engine.scan_fund_rotation(force=True, user_id=user["id"])
+
+    @app.post("/api/fund-rotation/push")
+    async def push_fund_rotation(request: Request):
+        user = require_auth(request)
+        try:
+            entry = await app.state.engine.push_fund_rotation(user_id=user["id"])
+            return {"ok": True, "entry": entry}
+        except Exception as exc:
+            raise HTTPException(400, f"推送基金轮动失败：{exc}") from None
+
     @app.post("/api/settings")
     async def save_settings(request: Request):
         user = require_auth(request)
@@ -526,6 +682,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(400, f"发送简报失败：{exc}") from None
 
+    app.include_router(build_quant_router(require_auth))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/")

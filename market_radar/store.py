@@ -1,5 +1,6 @@
 """SQLite persistence for users, watchlist items, settings, snapshots, and alert history."""
 
+from datetime import date
 import hashlib
 import hmac
 import json
@@ -25,6 +26,7 @@ USER_SETTING_KEYS = {
     "digest_times",
     "digest_enabled",
     "skip_digest_on_holidays",
+    "push_action_advice",
 }
 
 DEFAULT_SETTINGS = {
@@ -37,6 +39,7 @@ DEFAULT_SETTINGS = {
     "respect_market_hours": True,
     "respect_holidays": True,
     "skip_digest_on_holidays": True,
+    "push_action_advice": False,
     "custom_holidays": {"all": [], "cn": [], "hk": [], "us": []},
 }
 
@@ -194,6 +197,48 @@ class Store:
                 source TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS holdings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 1,
+                symbol TEXT NOT NULL,
+                market TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                shares REAL NOT NULL DEFAULT 0,
+                avg_cost REAL NOT NULL DEFAULT 0,
+                buy_date TEXT NOT NULL DEFAULT '',
+                take_profit_pct REAL,
+                stop_loss_pct REAL,
+                trailing_stop_pct REAL,
+                peak_price REAL,
+                cooldown_minutes INTEGER NOT NULL DEFAULT 120,
+                notes TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_price REAL,
+                last_change_pct REAL,
+                last_percentile REAL,
+                last_indicators TEXT NOT NULL DEFAULT '',
+                last_currency TEXT NOT NULL DEFAULT '',
+                last_updated REAL NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS holding_txns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                holding_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL DEFAULT 1,
+                side TEXT NOT NULL,
+                shares REAL NOT NULL,
+                price REAL NOT NULL,
+                txn_date TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS holding_cooldown (
+                holding_id INTEGER NOT NULL,
+                rule TEXT NOT NULL,
+                last_sent REAL NOT NULL,
+                PRIMARY KEY (holding_id, rule)
+            );
             """
         )
         self._migrate()
@@ -213,6 +258,13 @@ class Store:
             if "user_id" not in hist_cols:
                 self.db.execute(
                     "ALTER TABLE alert_history ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1"
+                )
+            hold_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(holdings)")}
+            if "last_percentile" not in hold_cols:
+                self.db.execute("ALTER TABLE holdings ADD COLUMN last_percentile REAL")
+            if "last_indicators" not in hold_cols:
+                self.db.execute(
+                    "ALTER TABLE holdings ADD COLUMN last_indicators TEXT NOT NULL DEFAULT ''"
                 )
 
             # Ensure default admin user (id=1) exists.
@@ -805,7 +857,11 @@ class Store:
             current = self.get_item(item_id)
             if not current:
                 return
-            final_name = current["name"] or (name or "")
+            cur_name = (current["name"] or "").strip()
+            if not cur_name or cur_name.upper() == (current["symbol"] or "").strip().upper():
+                final_name = (name or "").strip() or cur_name
+            else:
+                final_name = cur_name
             final_grid = current["last_grid_level"] if grid_level is None else grid_level
             self.db.execute(
                 """
@@ -979,6 +1035,274 @@ class Store:
             }
         return out
 
+    # --- Holdings (purchased positions monitoring) ---
+
+    def list_holdings(
+        self,
+        user_id: int | None = None,
+        *,
+        active_users_only: bool = False,
+    ) -> list[dict]:
+        if user_id is not None:
+            rows = self.db.execute(
+                "SELECT * FROM holdings WHERE user_id=? ORDER BY id DESC",
+                (int(user_id),),
+            ).fetchall()
+        elif active_users_only:
+            rows = self.db.execute(
+                "SELECT h.* FROM holdings h JOIN users u ON h.user_id=u.id WHERE u.enabled=1 ORDER BY h.id DESC"
+            ).fetchall()
+        else:
+            rows = self.db.execute("SELECT * FROM holdings ORDER BY id DESC").fetchall()
+        return [_enrich_holding(dict(r)) for r in rows]
+
+    def get_holding(self, holding_id: int, user_id: int | None = None) -> dict | None:
+        if user_id is not None:
+            row = self.db.execute(
+                "SELECT * FROM holdings WHERE id=? AND user_id=?",
+                (int(holding_id), int(user_id)),
+            ).fetchone()
+        else:
+            row = self.db.execute(
+                "SELECT * FROM holdings WHERE id=?",
+                (int(holding_id),),
+            ).fetchone()
+        return _enrich_holding(dict(row)) if row else None
+
+    def find_holding_by_symbol(self, user_id: int, symbol: str, market: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT * FROM holdings WHERE user_id=? AND upper(symbol)=upper(?) AND market=? LIMIT 1",
+            (int(user_id), str(symbol).strip(), str(market).strip()),
+        ).fetchone()
+        return _enrich_holding(dict(row)) if row else None
+
+    def create_holding(self, data: dict, user_id: int = 1) -> dict:
+        symbol = str(data.get("symbol") or "").strip().upper()
+        market = str(data.get("market") or "cn").strip()
+        if not symbol:
+            raise ValueError("标的代码不能为空")
+        shares = float(data.get("shares") or 0)
+        avg_cost = float(data.get("avg_cost") or 0)
+        if shares <= 0 or avg_cost <= 0:
+            raise ValueError("持有份额与买入成本价必须大于 0")
+        name = str(data.get("name") or symbol).strip()
+        buy_date = str(data.get("buy_date") or date.today().isoformat()).strip()
+        tp = _opt_float(data.get("take_profit_pct"))
+        sl = _opt_float(data.get("stop_loss_pct"))
+        ts = _opt_float(data.get("trailing_stop_pct"))
+        cooldown = max(5, int(data.get("cooldown_minutes") or 120))
+        notes = str(data.get("notes") or "").strip()
+        enabled = 1 if data.get("enabled", True) else 0
+        last_price = _opt_float(data.get("last_price"))
+        peak = max(avg_cost, last_price) if last_price else avg_cost
+        now = time.time()
+
+        # If merge_existing is requested and holding exists, record as buy-more txn
+        if data.get("merge_existing", True):
+            existing = self.find_holding_by_symbol(user_id, symbol, market)
+            if existing:
+                return self.trade_holding(
+                    existing["id"],
+                    side="buy",
+                    shares=shares,
+                    price=avg_cost,
+                    txn_date=buy_date,
+                    note=notes or "加仓",
+                    user_id=user_id,
+                    take_profit_pct=tp if tp is not None else existing["take_profit_pct"],
+                    stop_loss_pct=sl if sl is not None else existing["stop_loss_pct"],
+                    trailing_stop_pct=ts if ts is not None else existing["trailing_stop_pct"],
+                )
+
+        with self.db:
+            cur = self.db.execute(
+                """
+                INSERT INTO holdings(
+                    user_id, symbol, market, name, shares, avg_cost, buy_date,
+                    take_profit_pct, stop_loss_pct, trailing_stop_pct, peak_price,
+                    cooldown_minutes, notes, enabled, last_price, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(user_id), symbol, market, name, shares, avg_cost, buy_date,
+                    tp, sl, ts, peak, cooldown, notes, enabled, last_price, now,
+                ),
+            )
+            hid = int(cur.lastrowid)
+            self.db.execute(
+                """
+                INSERT INTO holding_txns(holding_id, user_id, side, shares, price, txn_date, note, created_at)
+                VALUES(?, ?, 'buy', ?, ?, ?, ?, ?)
+                """,
+                (hid, int(user_id), shares, avg_cost, buy_date, notes or "首次买入", now),
+            )
+        return self.get_holding(hid, user_id=user_id)  # type: ignore[return-value]
+
+    def update_holding(self, holding_id: int, data: dict, user_id: int = 1) -> dict | None:
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            return None
+        shares = float(data["shares"]) if data.get("shares") not in (None, "") else cur["shares"]
+        avg_cost = float(data["avg_cost"]) if data.get("avg_cost") not in (None, "") else cur["avg_cost"]
+        if shares <= 0 or avg_cost <= 0:
+            raise ValueError("持有份额与成本价必须大于 0")
+        name = str(data.get("name") if data.get("name") is not None else cur["name"]).strip() or cur["symbol"]
+        buy_date = str(data.get("buy_date") if data.get("buy_date") is not None else cur["buy_date"]).strip()
+        tp = _opt_float(data["take_profit_pct"]) if "take_profit_pct" in data else cur["take_profit_pct"]
+        sl = _opt_float(data["stop_loss_pct"]) if "stop_loss_pct" in data else cur["stop_loss_pct"]
+        ts = _opt_float(data["trailing_stop_pct"]) if "trailing_stop_pct" in data else cur["trailing_stop_pct"]
+        cooldown = max(5, int(data.get("cooldown_minutes") or cur["cooldown_minutes"] or 120))
+        notes = str(data.get("notes") if data.get("notes") is not None else cur["notes"]).strip()
+        enabled = 1 if data.get("enabled", cur["enabled"]) else 0
+        with self.db:
+            self.db.execute(
+                """
+                UPDATE holdings
+                SET name=?, shares=?, avg_cost=?, buy_date=?,
+                    take_profit_pct=?, stop_loss_pct=?, trailing_stop_pct=?,
+                    cooldown_minutes=?, notes=?, enabled=?
+                WHERE id=? AND user_id=?
+                """,
+                (name, shares, avg_cost, buy_date, tp, sl, ts, cooldown, notes, enabled, int(holding_id), int(user_id)),
+            )
+        return self.get_holding(holding_id, user_id=user_id)
+
+    def trade_holding(
+        self,
+        holding_id: int,
+        *,
+        side: str,
+        shares: float,
+        price: float,
+        txn_date: str = "",
+        note: str = "",
+        user_id: int = 1,
+        take_profit_pct: float | None = None,
+        stop_loss_pct: float | None = None,
+        trailing_stop_pct: float | None = None,
+    ) -> dict:
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            raise ValueError("持仓记录不存在")
+        qty = float(shares)
+        px = float(price)
+        if qty <= 0 or px <= 0:
+            raise ValueError("交易份额与成交价必须大于 0")
+        d_str = txn_date.strip() or date.today().isoformat()
+        now = time.time()
+
+        if side == "buy":
+            new_shares = cur["shares"] + qty
+            new_cost = (cur["shares"] * cur["avg_cost"] + qty * px) / new_shares
+            new_peak = max(cur["peak_price"] or new_cost, px)
+        elif side == "sell":
+            if qty > cur["shares"] + 1e-6:
+                raise ValueError(f"减仓份额 ({qty}) 不能超过当前持有 ({cur['shares']})")
+            new_shares = max(0.0, cur["shares"] - qty)
+            new_cost = cur["avg_cost"]
+            new_peak = cur["peak_price"]
+        else:
+            raise ValueError("side 必须为 buy 或 sell")
+
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO holding_txns(holding_id, user_id, side, shares, price, txn_date, note, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(holding_id), int(user_id), side, qty, px, d_str, note.strip(), now),
+            )
+            if new_shares <= 1e-6:
+                self.db.execute(
+                    "UPDATE holdings SET shares=0, enabled=0 WHERE id=? AND user_id=?",
+                    (int(holding_id), int(user_id)),
+                )
+            else:
+                tp = take_profit_pct if take_profit_pct is not None else cur["take_profit_pct"]
+                sl = stop_loss_pct if stop_loss_pct is not None else cur["stop_loss_pct"]
+                ts = trailing_stop_pct if trailing_stop_pct is not None else cur["trailing_stop_pct"]
+                self.db.execute(
+                    """
+                    UPDATE holdings
+                    SET shares=?, avg_cost=?, peak_price=?, enabled=1,
+                        take_profit_pct=?, stop_loss_pct=?, trailing_stop_pct=?
+                    WHERE id=? AND user_id=?
+                    """,
+                    (round(new_shares, 4), round(new_cost, 4), new_peak, tp, sl, ts, int(holding_id), int(user_id)),
+                )
+        return self.get_holding(holding_id, user_id=user_id)  # type: ignore[return-value]
+
+    def delete_holding(self, holding_id: int, user_id: int = 1) -> bool:
+        with self.db:
+            self.db.execute("DELETE FROM holding_txns WHERE holding_id=? AND user_id=?", (int(holding_id), int(user_id)))
+            self.db.execute("DELETE FROM holding_cooldown WHERE holding_id=?", (int(holding_id),))
+            cur = self.db.execute("DELETE FROM holdings WHERE id=? AND user_id=?", (int(holding_id), int(user_id)))
+            return cur.rowcount > 0
+
+    def list_holding_txns(self, holding_id: int, user_id: int = 1) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM holding_txns WHERE holding_id=? AND user_id=? ORDER BY id DESC LIMIT 100",
+            (int(holding_id), int(user_id)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_holding_quote(
+        self,
+        holding_id: int,
+        *,
+        price: float | None = None,
+        change_pct: float | None = None,
+        percentile: float | None = None,
+        indicators_json: str | None = None,
+        name: str | None = None,
+        currency: str | None = None,
+        error: str = "",
+    ):
+        now = time.time()
+        with self.db:
+            if error:
+                self.db.execute(
+                    "UPDATE holdings SET last_error=?, last_updated=? WHERE id=?",
+                    (str(error)[:240], now, int(holding_id)),
+                )
+                return
+            row = self.db.execute(
+                "SELECT peak_price, avg_cost, name, last_percentile, last_indicators FROM holdings WHERE id=?",
+                (int(holding_id),),
+            ).fetchone()
+            if not row:
+                return
+            cur_peak = float(row["peak_price"] or row["avg_cost"] or 0)
+            new_peak = max(cur_peak, float(price)) if price is not None else cur_peak
+            new_name = name if name and (not row["name"] or row["name"] == row["name"].upper()) else row["name"]
+            new_pct = percentile if percentile is not None else row["last_percentile"]
+            new_ind = indicators_json if indicators_json is not None else row["last_indicators"]
+            self.db.execute(
+                """
+                UPDATE holdings
+                SET last_price=?, last_change_pct=?, last_percentile=?, last_indicators=?,
+                    peak_price=?, name=?, last_currency=?, last_updated=?, last_error=''
+                WHERE id=?
+                """,
+                (price, change_pct, new_pct, new_ind, new_peak, new_name, currency or "", now, int(holding_id)),
+            )
+
+    def can_alert_holding(self, holding_id: int, rule: str, cooldown_minutes: int) -> bool:
+        row = self.db.execute(
+            "SELECT last_sent FROM holding_cooldown WHERE holding_id=? AND rule=?",
+            (int(holding_id), str(rule)),
+        ).fetchone()
+        if not row:
+            return True
+        return (time.time() - float(row["last_sent"])) >= max(60, int(cooldown_minutes) * 60)
+
+    def mark_holding_alerted(self, holding_id: int, rule: str):
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO holding_cooldown(holding_id, rule, last_sent) VALUES(?, ?, ?)",
+                (int(holding_id), str(rule), time.time()),
+            )
+
 
 def _user_public(row) -> dict:
     return {
@@ -1003,3 +1327,42 @@ def _opt_float(value) -> float | None:
     if value is None or value == "":
         return None
     return float(value)
+
+
+def _enrich_holding(d: dict) -> dict:
+    shares = float(d.get("shares") or 0)
+    avg_cost = float(d.get("avg_cost") or 0)
+    last_price = d.get("last_price")
+    peak_price = d.get("peak_price")
+    cost_amount = round(shares * avg_cost, 2)
+    d["cost_amount"] = cost_amount
+
+    if last_price is not None and shares > 0:
+        px = float(last_price)
+        mv = round(shares * px, 2)
+        pnl = round(mv - cost_amount, 2)
+        pnl_pct = round((px / avg_cost - 1.0) * 100.0, 2) if avg_cost > 0 else 0.0
+        d["market_value"] = mv
+        d["pnl_amount"] = pnl
+        d["pnl_pct"] = pnl_pct
+        if peak_price and float(peak_price) > 0:
+            dd = max(0.0, (1.0 - px / float(peak_price)) * 100.0)
+            d["drawdown_from_peak_pct"] = round(dd, 2)
+        else:
+            d["drawdown_from_peak_pct"] = 0.0
+    else:
+        d["market_value"] = None
+        d["pnl_amount"] = None
+        d["pnl_pct"] = None
+        d["drawdown_from_peak_pct"] = None
+
+    buy_date_str = str(d.get("buy_date") or "").strip()
+    holding_days = None
+    if buy_date_str:
+        try:
+            holding_days = max(0, (date.today() - date.fromisoformat(buy_date_str)).days)
+        except ValueError:
+            holding_days = None
+    d["holding_days"] = holding_days
+    d["fund_7d_free"] = (d.get("market") == "fund" and holding_days is not None and holding_days >= 7)
+    return d
