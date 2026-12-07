@@ -1314,3 +1314,391 @@ def diagnose_losing_holding(
         "best_plan": best_plan,
         "recovery_plans": ordered_plans,
     }
+
+
+def build_recovery_plan_state(
+    holding: dict,
+    plan_key: str,
+    *,
+    percentile: float | None = None,
+    snap: dict | None = None,
+    adopted_date: str | None = None,
+) -> dict:
+    """Create a persistable recovery plan with concrete buy/sell/stop price milestones."""
+    from datetime import date as _date
+
+    shares = float(holding.get("shares") or 0)
+    avg_cost = float(holding.get("avg_cost") or 0)
+    cur_px = float(holding.get("last_price") or avg_cost or 0)
+    cost_amt = float(holding.get("cost_amount") or round(shares * avg_cost, 2))
+    if shares <= 0 or avg_cost <= 0 or cur_px <= 0:
+        raise ValueError("持仓份额、成本价或现价无效，无法创建回本计划")
+
+    mkt = str(holding.get("market") or "cn").lower()
+    is_fund = mkt == "fund"
+    is_exchange = mkt == "cn"
+    is_overseas = mkt in ("us", "hk")
+    px_digits = 4 if is_fund else 3
+
+    diag = diagnose_losing_holding(holding, percentile, snap)
+    plan_meta = None
+    if diag:
+        plan_meta = next((p for p in diag["recovery_plans"] if p["key"] == plan_key), None)
+    if plan_meta is None:
+        raise ValueError(f"未找到对应的回本策略方案：{plan_key}")
+
+    strategy_profile = diag["strategy_profile"] if diag else ("fund" if is_fund else "overseas" if is_overseas else "cn")
+    initial_loss_pct = round((cur_px / avg_cost - 1.0) * 100.0, 2)
+    lock_info = _extract_fund_lock_info(holding) if is_fund else None
+
+    def _round_lot(raw_sh: float) -> float:
+        if is_exchange and shares >= 200:
+            return float(max(100, int(raw_sh // 100) * 100))
+        return round(raw_sh, 2)
+
+    steps: list[dict] = []
+    if plan_key == "fund_smart_dca":
+        steps = [
+            {
+                "id": "s1",
+                "label": "第1笔低位定投（-5%）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.95, px_digits),
+                "amount": max(100.0, round(cost_amt * 0.15, 0)),
+                "shares": None,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": "第2笔加码定投（-10%）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.90, px_digits),
+                "amount": max(100.0, round(cost_amt * 0.20, 0)),
+                "shares": None,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s3",
+                "label": "第3笔深跌定投（-15%）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.85, px_digits),
+                "amount": max(100.0, round(cost_amt * 0.25, 0)),
+                "shares": None,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key == "fund_rebound_convert":
+        free_sh = lock_info["free_shares"] if lock_info and lock_info["partial_locked"] else shares
+        trim_sh = round(min(free_sh * 0.5, shares * 0.25), 2) if free_sh > 0 else round(shares * 0.25, 2)
+        steps = [
+            {
+                "id": "s1",
+                "label": "第一档反弹减仓/转换（+10%）",
+                "action": "convert",
+                "direction": "gte",
+                "target_price": round(cur_px * 1.10, px_digits),
+                "amount": None,
+                "shares": trim_sh,
+                "require_7d_free": True,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": "第二档反弹减仓/转换（+20%）",
+                "action": "convert",
+                "direction": "gte",
+                "target_price": round(cur_px * 1.20, px_digits),
+                "amount": None,
+                "shares": trim_sh,
+                "require_7d_free": True,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key == "fund_wide_swing":
+        usable_sh = lock_info["free_shares"] if (lock_info and lock_info["has_lots"] and lock_info["free_shares"] > 0) else shares
+        swing_sh = round(min(usable_sh, shares * 0.35), 2)
+        steps = [
+            {
+                "id": "s1",
+                "label": "宽波段高抛卖点（+10%）",
+                "action": "sell",
+                "direction": "gte",
+                "target_price": round(cur_px * 1.10, px_digits),
+                "amount": None,
+                "shares": swing_sh,
+                "require_7d_free": True,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": "宽波段低吸接回（-8%）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.92, px_digits),
+                "amount": max(100.0, round(swing_sh * cur_px * 0.92, 0)),
+                "shares": None,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key == "fund_guard_check":
+        steps = [
+            {
+                "id": "s1",
+                "label": "基金风控底线（-15%）",
+                "action": "stop",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.85, px_digits),
+                "amount": None,
+                "shares": round(shares * 0.5, 2),
+                "require_7d_free": True,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": "反弹减负转换点（+10%）",
+                "action": "convert",
+                "direction": "gte",
+                "target_price": round(cur_px * 1.10, px_digits),
+                "amount": None,
+                "shares": round(shares * 0.25, 2),
+                "require_7d_free": True,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key in ("swing_t", "overseas_t0_swing"):
+        delta = 0.06 if plan_key == "overseas_t0_swing" else 0.05
+        pct_lbl = "6%" if plan_key == "overseas_t0_swing" else "5%"
+        t_sh = _round_lot(shares * 0.4)
+        steps = [
+            {
+                "id": "s1",
+                "label": f"波段高抛卖点（+{pct_lbl}）",
+                "action": "sell",
+                "direction": "gte",
+                "target_price": round(cur_px * (1.0 + delta), px_digits),
+                "amount": None,
+                "shares": t_sh,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": f"波段低吸买点（-{pct_lbl}）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * (1.0 - delta), px_digits),
+                "amount": None,
+                "shares": t_sh,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key == "rebound_switch":
+        trim_sh = _round_lot(shares * 0.25)
+        steps = [
+            {
+                "id": "s1",
+                "label": "第一档反弹减仓（+10%）",
+                "action": "sell",
+                "direction": "gte",
+                "target_price": round(cur_px * 1.10, px_digits),
+                "amount": None,
+                "shares": trim_sh,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": "第二档反弹减仓（+20%）",
+                "action": "sell",
+                "direction": "gte",
+                "target_price": round(cur_px * 1.20, px_digits),
+                "amount": None,
+                "shares": trim_sh,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key == "staged_avg":
+        steps = [
+            {
+                "id": "s1",
+                "label": "第1批左侧补仓（-6%）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.94, px_digits),
+                "amount": max(100.0, round(cost_amt * 0.25, 0)),
+                "shares": None,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+            {
+                "id": "s2",
+                "label": "第2批左侧补仓（-12%）",
+                "action": "buy",
+                "direction": "lte",
+                "target_price": round(cur_px * 0.88, px_digits),
+                "amount": max(100.0, round(cost_amt * 0.35, 0)),
+                "shares": None,
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+    elif plan_key in ("new_guard", "overseas_hard_stop"):
+        drop = 0.12 if plan_key == "overseas_hard_stop" else 0.15
+        pct_lbl = "-12%" if plan_key == "overseas_hard_stop" else "-15%"
+        steps = [
+            {
+                "id": "s1",
+                "label": f"新止损防线（{pct_lbl}）",
+                "action": "stop",
+                "direction": "lte",
+                "target_price": round(cur_px * (1.0 - drop), px_digits),
+                "amount": None,
+                "shares": _round_lot(shares * 0.5),
+                "require_7d_free": False,
+                "done": False,
+                "done_at": None,
+            },
+        ]
+
+    return {
+        "plan_key": plan_key,
+        "title": plan_meta["title"],
+        "short_title": _PLAN_SHORT_TITLES.get(plan_key, plan_meta["title"]),
+        "strategy_profile": strategy_profile,
+        "adopted_at": adopted_date or _date.today().isoformat(),
+        "anchor_price": round(cur_px, px_digits),
+        "initial_avg_cost": round(avg_cost, px_digits),
+        "initial_loss_pct": initial_loss_pct,
+        "steps": steps,
+    }
+
+
+def evaluate_recovery_plan(holding: dict) -> dict | None:
+    """Evaluate real-time progress and milestone triggers for a holding's adopted recovery plan."""
+    plan = holding.get("recovery_plan")
+    if not isinstance(plan, dict) or not plan.get("plan_key"):
+        return None
+
+    last_price = holding.get("last_price")
+    cur_px = float(last_price) if last_price is not None and float(last_price) > 0 else None
+    pnl_pct = holding.get("pnl_pct")
+    mkt = str(holding.get("market") or "cn").lower()
+    is_fund = mkt == "fund"
+    lock_info = _extract_fund_lock_info(holding) if is_fund else None
+    all_locked = bool(lock_info and lock_info.get("all_locked"))
+
+    recovered = pnl_pct is not None and float(pnl_pct) >= 0.0
+    raw_steps = plan.get("steps") or []
+    total_steps = len(raw_steps)
+    done_steps = sum(1 for s in raw_steps if s.get("done"))
+    steps_pct = round(done_steps / total_steps * 100.0, 1) if total_steps > 0 else 0.0
+
+    init_loss = float(plan.get("initial_loss_pct") or 0.0)
+    if recovered:
+        breakeven_progress_pct = 100.0
+    elif pnl_pct is not None and init_loss < 0:
+        breakeven_progress_pct = round(
+            max(0.0, min(99.0, (1.0 - abs(float(pnl_pct)) / abs(init_loss)) * 100.0)),
+            1,
+        )
+    else:
+        breakeven_progress_pct = 0.0
+
+    evaluated_steps: list[dict] = []
+    triggered_steps: list[dict] = []
+    blocked_steps: list[dict] = []
+    pending_steps: list[dict] = []
+
+    for s in raw_steps:
+        tgt = float(s.get("target_price") or 0)
+        direction = str(s.get("direction") or "lte")
+        done = bool(s.get("done"))
+        dist_pct = round((tgt / cur_px - 1.0) * 100.0, 2) if (cur_px and tgt > 0) else None
+        hit = False
+        if not done and cur_px is not None and tgt > 0:
+            hit = (cur_px <= tgt) if direction == "lte" else (cur_px >= tgt)
+        blocked_7d = bool(hit and s.get("require_7d_free") and is_fund and all_locked)
+
+        item = {
+            **s,
+            "distance_pct": dist_pct,
+            "triggered": hit and not blocked_7d,
+            "blocked_7d": blocked_7d,
+        }
+        evaluated_steps.append(item)
+        if not done:
+            pending_steps.append(item)
+            if item["triggered"]:
+                triggered_steps.append(item)
+            elif blocked_7d:
+                blocked_steps.append(item)
+
+    next_step = None
+    if pending_steps:
+        next_step = min(
+            pending_steps,
+            key=lambda x: abs(x["distance_pct"]) if x["distance_pct"] is not None else 9999.0,
+        )
+
+    if recovered:
+        status = "recovered"
+        summary = f"🎉 已回本！原计划「{plan.get('short_title')}」达成"
+    elif triggered_steps:
+        status = "triggered"
+        first = triggered_steps[0]
+        op = "≤" if first.get("direction") == "lte" else "≥"
+        summary = f"🔔 到达关键点：{first['label']}（目标 {op}{first['target_price']}）"
+    elif blocked_steps:
+        status = "blocked_7d"
+        first = blocked_steps[0]
+        unlock = (lock_info or {}).get("next_unlock_date")
+        u_txt = f"（预计 {unlock} 解锁）" if unlock else ""
+        summary = f"⏳ 已到「{first['label']}」但未满7天{u_txt}，暂缓卖出免罚"
+    elif next_step and next_step.get("distance_pct") is not None:
+        status = "tracking"
+        d = next_step["distance_pct"]
+        sign = "+" if d > 0 else ""
+        summary = f"距「{next_step['label']} {next_step['target_price']}」还差 {sign}{d:.1f}%"
+    else:
+        status = "tracking"
+        summary = f"已完成 {done_steps}/{total_steps} 步，持续监控中"
+
+    return {
+        "plan_key": plan.get("plan_key"),
+        "short_title": plan.get("short_title"),
+        "status": status,
+        "recovered": recovered,
+        "done_steps": done_steps,
+        "total_steps": total_steps,
+        "steps_pct": steps_pct,
+        "breakeven_progress_pct": breakeven_progress_pct,
+        "summary": summary,
+        "triggered_steps": triggered_steps,
+        "blocked_steps": blocked_steps,
+        "next_step": next_step,
+        "steps": evaluated_steps,
+    }

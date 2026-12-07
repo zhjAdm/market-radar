@@ -571,3 +571,97 @@ def test_market_specific_recovery_strategies_and_fund_fee(tmp_path: Path):
         sim = r_sim.json()["simulation"]
         assert sim["fee_amount"] == 1.5
         assert sim["add_shares"] == 998.5
+
+
+def test_adopt_recovery_plan_progress_and_milestone_alerts(tmp_path: Path):
+    price_box = {"px": 1.00}
+
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(symbol, market, "测试指数基", price_box["px"], -1.5, "CNY", percentile=20.0)
+
+    cfg = Config(data_dir=tmp_path / "data_rp", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        old_day = (date.today() - timedelta(days=15)).isoformat()
+        created = client.post(
+            "/api/holdings",
+            json={
+                "symbol": "020603",
+                "market": "fund",
+                "name": "测试指数基",
+                "shares": 4000,
+                "avg_cost": 1.25,
+                "buy_date": old_day,
+            },
+        ).json()["holding"]
+        hid = created["id"]
+
+        # 1. Adopt fund_smart_dca at price 1.00 (-20% loss) -> 3 buy steps (0.95, 0.90, 0.85)
+        r_adopt = client.post(f"/api/holdings/{hid}/recovery-plan", json={"plan_key": "fund_smart_dca"})
+        assert r_adopt.status_code == 200
+        h_adopted = r_adopt.json()["holding"]
+        assert h_adopted["recovery_plan"]["plan_key"] == "fund_smart_dca"
+        assert len(h_adopted["recovery_plan"]["steps"]) == 3
+        prog = h_adopted["recovery_progress"]
+        assert prog["status"] == "tracking"
+        assert prog["done_steps"] == 0
+        assert prog["total_steps"] == 3
+
+        # 2. Price drops to 0.94 -> hits s1 (<= 0.95) -> refresh triggers "回本买点" alert
+        price_box["px"] = 0.94
+        r_ref1 = client.post("/api/holdings/refresh")
+        assert r_ref1.status_code == 200
+        h_hit = r_ref1.json()["holdings"][0]
+        assert h_hit["recovery_progress"]["status"] == "triggered"
+        assert h_hit["recovery_progress"]["triggered_steps"][0]["id"] == "s1"
+
+        hist1 = client.get("/api/state").json()["history"]
+        assert any(e["kind"] == "回本买点" and "第1笔低位定投" in e["title"] for e in hist1)
+
+        # 3. Mark s1 as completed -> progress updates to 1/3
+        r_step = client.post(
+            f"/api/holdings/{hid}/recovery-plan/step",
+            json={"step_id": "s1", "done": True},
+        )
+        assert r_step.status_code == 200
+        prog2 = r_step.json()["holding"]["recovery_progress"]
+        assert prog2["done_steps"] == 1
+        assert prog2["status"] == "tracking"
+
+        # 4. Price rebounds to 1.26 (>= avg_cost 1.25) -> recovered & fires "回本达成" alert
+        price_box["px"] = 1.26
+        r_ref2 = client.post("/api/holdings/refresh")
+        assert r_ref2.status_code == 200
+        h_rec = r_ref2.json()["holdings"][0]
+        assert h_rec["recovery_progress"]["status"] == "recovered"
+        assert h_rec["recovery_progress"]["breakeven_progress_pct"] == 100.0
+        hist2 = client.get("/api/state").json()["history"]
+        assert any(e["kind"] == "回本达成" for e in hist2)
+
+        # 5. Clear recovery plan
+        r_del = client.delete(f"/api/holdings/{hid}/recovery-plan")
+        assert r_del.status_code == 200
+        assert r_del.json()["holdings"][0]["recovery_plan"] is None
+
+        # 6. Fund locked < 7 days + rebound_convert hit -> blocked_7d instead of triggered
+        recent_day = (date.today() - timedelta(days=2)).isoformat()
+        price_box["px"] = 1.00
+        h_lock = client.post(
+            "/api/holdings",
+            json={
+                "symbol": "005827",
+                "market": "fund",
+                "name": "锁定测试基",
+                "shares": 2000,
+                "avg_cost": 1.20,
+                "buy_date": recent_day,
+            },
+        ).json()["holding"]
+        lid = h_lock["id"]
+        client.post(f"/api/holdings/{lid}/recovery-plan", json={"plan_key": "fund_rebound_convert"})
+        price_box["px"] = 1.12  # +12%, hits +10% target (1.10) but still < 7 days!
+        r_ref3 = client.post("/api/holdings/refresh")
+        h_lock_after = next(x for x in r_ref3.json()["holdings"] if x["id"] == lid)
+        assert h_lock_after["recovery_progress"]["status"] == "blocked_7d"
+        assert len(h_lock_after["recovery_progress"]["triggered_steps"]) == 0
+        assert len(h_lock_after["recovery_progress"]["blocked_steps"]) == 1

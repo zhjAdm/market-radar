@@ -2317,6 +2317,37 @@ function renderHoldings() {
       card.appendChild(advBox);
     }
 
+    // Active adopted recovery plan progress strip on the card
+    if (h.recovery_plan && h.recovery_progress) {
+      const rp = h.recovery_progress;
+      const rpTone = rp.status === "recovered" ? "good" : (rp.status === "triggered" || rp.status === "blocked_7d") ? "warn" : "neutral";
+      const rpBox = document.createElement("div");
+      rpBox.className = `rec-box ${rpTone}`;
+      rpBox.style.cursor = "pointer";
+      rpBox.title = "点击查看回本计划详情与打卡进度";
+      rpBox.addEventListener("click", () => openHoldingCalcModal(h));
+
+      const rpHead = document.createElement("div");
+      rpHead.className = "rec-score";
+      rpHead.textContent = `📌 ${rp.short_title} · ${rp.done_steps}/${rp.total_steps} 步 · 回本 ${rp.breakeven_progress_pct}%`;
+
+      const rpMeter = document.createElement("div");
+      rpMeter.className = "meter";
+      rpMeter.style.margin = "5px 0";
+      const rpFill = document.createElement("div");
+      rpFill.className = "meter-fill " + (rp.status === "recovered" ? "low" : rp.status === "triggered" ? "high" : "");
+      const pctBar = Math.max(rp.breakeven_progress_pct || 0, rp.steps_pct || 0);
+      rpFill.style.width = `${Math.min(100, Math.max(4, pctBar))}%`;
+      rpMeter.appendChild(rpFill);
+
+      const rpSub = document.createElement("div");
+      rpSub.className = "rec-summary";
+      rpSub.textContent = rp.summary;
+
+      rpBox.append(rpHead, rpMeter, rpSub);
+      card.appendChild(rpBox);
+    }
+
     // Compact single-line risk rules summary (replaces noisy multi-row gray pills)
     const ruleParts = [];
     if (h.take_profit_pct != null) ruleParts.push(`止盈 +${h.take_profit_pct}%`);
@@ -2325,7 +2356,7 @@ function renderHoldings() {
     if (h.market === "fund" && h.fund_lots && h.fund_lots.any_free && h.fund_lots.locked_shares > 0) {
       ruleParts.push(`免罚可卖 ${h.fund_lots.free_shares} 份`);
     }
-    if (h.loss_diagnosis && h.loss_diagnosis.best_plan && h.loss_diagnosis.best_plan.short_title) {
+    if (!h.recovery_plan && h.loss_diagnosis && h.loss_diagnosis.best_plan && h.loss_diagnosis.best_plan.short_title) {
       ruleParts.push(`最优回本：${h.loss_diagnosis.best_plan.short_title}`);
     }
     if (ruleParts.length) {
@@ -2353,11 +2384,11 @@ function renderHoldings() {
     tradeBtn.addEventListener("click", () => openHoldingTradeModal(h));
     foot.appendChild(tradeBtn);
 
-    if (h.loss_diagnosis) {
+    if (h.loss_diagnosis || h.recovery_plan) {
       const calcBtn = document.createElement("button");
       calcBtn.type = "button";
       calcBtn.className = "btn sm";
-      calcBtn.textContent = "回本策略";
+      calcBtn.textContent = h.recovery_plan ? "回本进度" : "回本策略";
       calcBtn.addEventListener("click", () => openHoldingCalcModal(h));
       foot.appendChild(calcBtn);
     }
@@ -2640,8 +2671,29 @@ function openHoldingCalcModal(h) {
   $("btn-hc-apply").hidden = true;
 
   const diagEl = $("hc-diagnosis");
+  const presetsBox = $("hc-presets");
+  presetsBox.replaceChildren();
   const ld = h.loss_diagnosis;
+  const activePlan = h.recovery_plan;
+  const activeProg = h.recovery_progress;
+
+  const _adoptPlan = async (planKey) => {
+    try {
+      const res = await api(`/api/holdings/${h.id}/recovery-plan`, {
+        method: "POST",
+        body: JSON.stringify({ plan_key: planKey }),
+      });
+      toast("已采纳回本计划并开启关键点 Bark 盯盘");
+      await loadState();
+      const refreshed = (res.holdings || []).find((x) => x.id === h.id) || res.holding;
+      if (refreshed) openHoldingCalcModal(refreshed);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
   if (ld) {
+    diagEl.hidden = false;
     diagEl.className = `rec-box ${ld.tone || "neutral"}`;
     diagEl.replaceChildren();
     const head = document.createElement("div");
@@ -2665,9 +2717,126 @@ function openHoldingCalcModal(h) {
       rs.appendChild(tag);
     }
     diagEl.append(head, sug, rs);
+  } else if (activePlan) {
+    diagEl.hidden = false;
+    diagEl.className = "rec-box good";
+    diagEl.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "rec-score";
+    head.textContent = "🎉 当前持仓已浮盈回本";
+    const sug = document.createElement("div");
+    sug.className = "rec-summary";
+    sug.textContent = "原回本计划已达成，你可以点击下方「结束计划」清理盯盘状态。";
+    diagEl.append(head, sug);
+  } else {
+    diagEl.hidden = true;
+  }
 
-    const presetsBox = $("hc-presets");
-    presetsBox.replaceChildren();
+  // Active recovery plan progress & interactive milestone checklist
+  if (activePlan && activeProg) {
+    const ah = document.createElement("div");
+    ah.className = "sub-head";
+    ah.style.display = "flex";
+    ah.style.justifyContent = "space-between";
+    ah.style.alignItems = "center";
+    const ahTxt = document.createElement("span");
+    ahTxt.textContent = `📌 正在执行：${activePlan.short_title}（${activeProg.done_steps}/${activeProg.total_steps} 步 · 回本进度 ${activeProg.breakeven_progress_pct}%）`;
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn sm ghost";
+    cancelBtn.textContent = activeProg.recovered ? "结束计划" : "取消盯盘";
+    cancelBtn.addEventListener("click", async () => {
+      try {
+        await api(`/api/holdings/${h.id}/recovery-plan`, { method: "DELETE" });
+        toast("已结束回本计划");
+        await loadState();
+        const refreshed = (state.holdings || []).find((x) => x.id === h.id);
+        if (refreshed && refreshed.loss_diagnosis) openHoldingCalcModal(refreshed);
+        else $("holding-calc-modal").close();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    ah.append(ahTxt, cancelBtn);
+
+    const aBox = document.createElement("div");
+    const aTone = activeProg.status === "recovered" ? "good" : (activeProg.status === "triggered" || activeProg.status === "blocked_7d") ? "warn" : "neutral";
+    aBox.className = `rec-box ${aTone}`;
+    aBox.style.marginBottom = "12px";
+
+    const aSummary = document.createElement("div");
+    aSummary.className = "rec-score";
+    aSummary.textContent = activeProg.summary;
+
+    const aMeter = document.createElement("div");
+    aMeter.className = "meter";
+    aMeter.style.margin = "6px 0 10px";
+    const aFill = document.createElement("div");
+    aFill.className = "meter-fill " + (activeProg.recovered ? "low" : activeProg.status === "triggered" ? "high" : "");
+    aFill.style.width = `${Math.min(100, Math.max(4, Math.max(activeProg.breakeven_progress_pct || 0, activeProg.steps_pct || 0)))}%`;
+    aMeter.appendChild(aFill);
+
+    aBox.append(aSummary, aMeter);
+
+    for (const stp of activeProg.steps || []) {
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.justifyContent = "space-between";
+      row.style.alignItems = "center";
+      row.style.gap = "8px";
+      row.style.padding = "6px 0";
+      row.style.borderTop = "1px solid var(--border)";
+
+      const info = document.createElement("div");
+      info.style.fontSize = "13px";
+      const op = stp.direction === "lte" ? "≤" : "≥";
+      const qtyTxt = stp.amount ? ` · 约 ¥${stp.amount}` : (stp.shares ? ` · 约 ${stp.shares} 份` : "");
+      let statusTxt = "";
+      if (stp.done) statusTxt = ` ✅ 已完成${stp.done_at ? ` (${stp.done_at})` : ""}`;
+      else if (stp.triggered) statusTxt = " 🔔 已触达！";
+      else if (stp.blocked_7d) statusTxt = " ⏳ 已到价但未满7天";
+      else if (stp.distance_pct != null) statusTxt = `（距目标 ${stp.distance_pct > 0 ? "+" : ""}${stp.distance_pct}%）`;
+
+      info.textContent = `${stp.label} · 目标 ${op}${stp.target_price}${qtyTxt}${statusTxt}`;
+      if (stp.done) info.style.opacity = "0.65";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = stp.done ? "btn sm ghost" : (stp.triggered ? "btn sm primary" : "btn sm");
+      toggleBtn.textContent = stp.done ? "撤销" : "标记已完成";
+      toggleBtn.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/holdings/${h.id}/recovery-plan/step`, {
+            method: "POST",
+            body: JSON.stringify({ step_id: stp.id, done: !stp.done }),
+          });
+          toast(stp.done ? "已撤销完成状态" : "已打卡完成该步骤");
+          await loadState();
+          const refreshed = (res.holdings || []).find((x) => x.id === h.id) || res.holding;
+          if (refreshed) openHoldingCalcModal(refreshed);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      row.append(info, toggleBtn);
+      aBox.appendChild(row);
+    }
+    presetsBox.append(ah, aBox);
+  }
+
+  if (ld) {
+    const _makeAdoptBtn = (planKey) => {
+      const isCurrent = activePlan && activePlan.plan_key === planKey;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = isCurrent ? "btn sm" : "btn sm primary";
+      btn.textContent = isCurrent ? "✓ 正在盯盘此方案" : "采纳并开启盯盘";
+      btn.disabled = !!isCurrent;
+      if (!isCurrent) btn.addEventListener("click", () => _adoptPlan(planKey));
+      return btn;
+    };
+
     if (ld.best_plan) {
       const bh = document.createElement("div");
       bh.className = "sub-head";
@@ -2675,16 +2844,22 @@ function openHoldingCalcModal(h) {
       const bBox = document.createElement("div");
       bBox.className = "rec-box good";
       bBox.style.marginBottom = "10px";
+      const bTop = document.createElement("div");
+      bTop.style.display = "flex";
+      bTop.style.justifyContent = "space-between";
+      bTop.style.alignItems = "center";
+      bTop.style.gap = "8px";
       const bt = document.createElement("div");
       bt.className = "rec-score";
       bt.textContent = `🏆 最优首选 · ${ld.best_plan.title}`;
+      bTop.append(bt, _makeAdoptBtn(ld.best_plan.key));
       const bw = document.createElement("div");
       bw.className = "item-sub";
       bw.textContent = `为什么选它：${ld.best_plan.why_best}`;
       const bs = document.createElement("div");
       bs.className = "rec-summary";
       bs.textContent = ld.best_plan.steps;
-      bBox.append(bt, bw, bs);
+      bBox.append(bTop, bw, bs);
       presetsBox.append(bh, bBox);
     }
     const otherPlans = (ld.recovery_plans || []).filter((p) => !p.is_best);
@@ -2701,16 +2876,22 @@ function openHoldingCalcModal(h) {
         const pBox = document.createElement("div");
         pBox.className = "rec-box " + (plan.recommended ? "good" : "neutral");
         pBox.style.marginBottom = "8px";
+        const pTop = document.createElement("div");
+        pTop.style.display = "flex";
+        pTop.style.justifyContent = "space-between";
+        pTop.style.alignItems = "center";
+        pTop.style.gap = "8px";
         const pt = document.createElement("div");
         pt.className = "rec-score";
         pt.textContent = (plan.recommended ? "⭐ 备选推荐 · " : "") + plan.title;
+        pTop.append(pt, _makeAdoptBtn(plan.key));
         const pf = document.createElement("div");
         pf.className = "item-sub";
         pf.textContent = plan.fit;
         const ps = document.createElement("div");
         ps.className = "rec-summary";
         ps.textContent = plan.steps;
-        pBox.append(pt, pf, ps);
+        pBox.append(pTop, pf, ps);
         presetsBox.appendChild(pBox);
       }
     }

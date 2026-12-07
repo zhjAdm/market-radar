@@ -217,6 +217,7 @@ class Store:
                 last_change_pct REAL,
                 last_percentile REAL,
                 last_indicators TEXT NOT NULL DEFAULT '',
+                recovery_plan TEXT NOT NULL DEFAULT '',
                 last_currency TEXT NOT NULL DEFAULT '',
                 last_updated REAL NOT NULL DEFAULT 0,
                 last_error TEXT NOT NULL DEFAULT '',
@@ -265,6 +266,10 @@ class Store:
             if "last_indicators" not in hold_cols:
                 self.db.execute(
                     "ALTER TABLE holdings ADD COLUMN last_indicators TEXT NOT NULL DEFAULT ''"
+                )
+            if "recovery_plan" not in hold_cols:
+                self.db.execute(
+                    "ALTER TABLE holdings ADD COLUMN recovery_plan TEXT NOT NULL DEFAULT ''"
                 )
 
             # Ensure default admin user (id=1) exists.
@@ -1453,6 +1458,51 @@ class Store:
                 (price, change_pct, new_pct, new_ind, new_peak, new_name, currency or "", now, int(holding_id)),
             )
 
+    def set_holding_recovery_plan(
+        self, holding_id: int, plan: dict | None, *, user_id: int | None = None
+    ) -> dict | None:
+        h = self.get_holding(holding_id, user_id=user_id)
+        if not h:
+            return None
+        raw = json.dumps(plan, ensure_ascii=False) if plan else ""
+        with self.db:
+            self.db.execute(
+                "UPDATE holdings SET recovery_plan=? WHERE id=?",
+                (raw, int(holding_id)),
+            )
+            self.db.execute(
+                "DELETE FROM holding_cooldown WHERE holding_id=? AND (rule LIKE 'recovery_%')",
+                (int(holding_id),),
+            )
+        return self.get_holding(holding_id, user_id=user_id)
+
+    def toggle_recovery_step(
+        self, holding_id: int, step_id: str, done: bool, *, user_id: int | None = None
+    ) -> dict | None:
+        h = self.get_holding(holding_id, user_id=user_id)
+        if not h:
+            return None
+        plan = h.get("recovery_plan")
+        if not isinstance(plan, dict):
+            raise ValueError("当前持仓尚未采纳回本计划")
+        steps = plan.get("steps") or []
+        found = False
+        now_d = date.today().isoformat()
+        for s in steps:
+            if s.get("id") == step_id:
+                s["done"] = bool(done)
+                s["done_at"] = now_d if done else None
+                found = True
+                break
+        if not found:
+            raise ValueError(f"未找到计划步骤：{step_id}")
+        with self.db:
+            self.db.execute(
+                "UPDATE holdings SET recovery_plan=? WHERE id=?",
+                (json.dumps(plan, ensure_ascii=False), int(holding_id)),
+            )
+        return self.get_holding(holding_id, user_id=user_id)
+
     def can_alert_holding(self, holding_id: int, rule: str, cooldown_minutes: int) -> bool:
         row = self.db.execute(
             "SELECT last_sent FROM holding_cooldown WHERE holding_id=? AND rule=?",
@@ -1641,4 +1691,13 @@ def _enrich_holding(d: dict, *, txns: list[dict] | None = None) -> dict:
     else:
         d["fund_lots"] = None
         d["fund_7d_free"] = False
+
+    raw_plan = d.get("recovery_plan")
+    if isinstance(raw_plan, str) and raw_plan.strip():
+        try:
+            d["recovery_plan"] = json.loads(raw_plan)
+        except ValueError:
+            d["recovery_plan"] = None
+    elif not isinstance(raw_plan, dict):
+        d["recovery_plan"] = None
     return d

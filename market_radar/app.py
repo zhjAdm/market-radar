@@ -31,7 +31,9 @@ from .quant import (
 from .recommend import (
     advise_holding_action,
     advise_watchlist_action,
+    build_recovery_plan_state,
     diagnose_losing_holding,
+    evaluate_recovery_plan,
     score_item,
     simulate_averaging_down,
 )
@@ -295,6 +297,7 @@ def create_app(
                 snap = {}
             h["action_advice"] = advise_holding_action(h, h.get("last_percentile"), snap)
             h["loss_diagnosis"] = diagnose_losing_holding(h, h.get("last_percentile"), snap)
+            h["recovery_progress"] = evaluate_recovery_plan(h)
         return holdings
 
     def _holiday_view(store: Store, engine: RadarEngine, settings: dict) -> dict:
@@ -473,6 +476,56 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return {"ok": True, "simulation": sim}
+
+    @app.post("/api/holdings/{holding_id}/recovery-plan")
+    async def adopt_recovery_plan(holding_id: int, request: Request):
+        user = require_auth(request)
+        h = app.state.store.get_holding(holding_id, user_id=user["id"])
+        if not h:
+            raise HTTPException(404, "持仓记录不存在")
+        body = await request.json()
+        plan_key = str(body.get("plan_key") or "").strip()
+        if not plan_key:
+            raise HTTPException(400, "缺少 plan_key")
+        try:
+            snap = json.loads(h.get("last_indicators") or "{}")
+        except ValueError:
+            snap = {}
+        try:
+            plan = build_recovery_plan_state(h, plan_key, percentile=h.get("last_percentile"), snap=snap)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        updated = app.state.store.set_holding_recovery_plan(holding_id, plan, user_id=user["id"])
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), updated)
+        return {"ok": True, "holding": enriched_one, "holdings": holdings, "summary": _holdings_summary(holdings)}
+
+    @app.post("/api/holdings/{holding_id}/recovery-plan/step")
+    async def toggle_holding_recovery_step(holding_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        step_id = str(body.get("step_id") or "").strip()
+        done = bool(body.get("done", True))
+        if not step_id:
+            raise HTTPException(400, "缺少 step_id")
+        try:
+            updated = app.state.store.toggle_recovery_step(holding_id, step_id, done, user_id=user["id"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not updated:
+            raise HTTPException(404, "持仓记录不存在")
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), updated)
+        return {"ok": True, "holding": enriched_one, "holdings": holdings, "summary": _holdings_summary(holdings)}
+
+    @app.delete("/api/holdings/{holding_id}/recovery-plan")
+    async def clear_holding_recovery_plan(holding_id: int, request: Request):
+        user = require_auth(request)
+        updated = app.state.store.set_holding_recovery_plan(holding_id, None, user_id=user["id"])
+        if not updated:
+            raise HTTPException(404, "持仓记录不存在")
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        return {"ok": True, "holdings": holdings, "summary": _holdings_summary(holdings)}
 
     @app.post("/api/holdings/{holding_id}/convert")
     async def convert_fund_holding(holding_id: int, request: Request):

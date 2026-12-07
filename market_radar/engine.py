@@ -26,6 +26,7 @@ from .recommend import (
     advise_holding_action,
     advise_watchlist_action,
     evaluate_fund_metrics,
+    evaluate_recovery_plan,
     format_fund_rotation_push,
     format_recommendations_push,
     rank_fund_rotation,
@@ -1063,6 +1064,48 @@ class RadarEngine:
                     f"现价 {quote.price} · 成本 {updated['avg_cost']} · 浮亏 {pnl_pct:+.2f}%\n{h_adv['reason']}",
                     max(240, cooldown),
                 ))
+
+            # Adopted recovery plan milestone & breakeven alerts
+            rp = evaluate_recovery_plan(updated)
+            if rp:
+                plan_key = rp["plan_key"]
+                plan_name = rp.get("short_title") or plan_key
+                if rp.get("recovered"):
+                    h_alerts.append((
+                        f"recovery_done:{plan_key}",
+                        "回本达成",
+                        f"🎉 {label} 已回本！计划「{plan_name}」达成",
+                        f"现价 {quote.price} · 成本 {updated['avg_cost']} · 浮盈 {pnl_pct:+.2f}%（{pnl_amt:+.2f}）\n"
+                        f"计划步骤进度：{rp['done_steps']}/{rp['total_steps']}，可在持仓页结束该回本计划。",
+                        365 * 24 * 60,
+                    ))
+                else:
+                    for stp in rp.get("triggered_steps") or []:
+                        act = stp.get("action")
+                        op = "≤" if stp.get("direction") == "lte" else "≥"
+                        detail_bits = []
+                        if stp.get("amount"):
+                            detail_bits.append(f"建议金额 ¥{stp['amount']:.0f}")
+                        if stp.get("shares"):
+                            detail_bits.append(f"建议份额 {stp['shares']:g} 份")
+                        if updated.get("market") == "fund":
+                            detail_bits.append("请在交易日 15:00 前提交")
+                        detail_txt = " · ".join(detail_bits)
+                        if act == "buy":
+                            icon, grp, act_lbl = "🟢", "回本买点", "到达回本买点"
+                        elif act == "stop":
+                            icon, grp, act_lbl = "🛑", "回本防线", "触及回本防线"
+                        else:
+                            icon, grp, act_lbl = "🟠", "回本卖点", "到达回本卖点"
+                        h_alerts.append((
+                            f"recovery_step:{plan_key}:{stp['id']}",
+                            grp,
+                            f"{icon} {label} {act_lbl}：{stp['label']}",
+                            f"计划「{plan_name}」进度 {rp['done_steps']}/{rp['total_steps']} · 回本进度 {rp['breakeven_progress_pct']}%\n"
+                            f"现价 {quote.price}（目标 {op}{stp['target_price']}）· 均价 {updated['avg_cost']} · 浮亏 {pnl_pct:+.2f}%\n"
+                            f"{detail_txt}",
+                            max(240, cooldown),
+                        ))
 
             for rule_key, group, title, body, cd in h_alerts:
                 if not self.store.can_alert_holding(updated["id"], rule_key, cd):
