@@ -6,10 +6,11 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import re
 import time
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 
@@ -745,10 +746,20 @@ def create_app(
     app.include_router(build_quant_router(require_auth))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    def _asset_hash(filename: str) -> str:
+        p = STATIC_DIR / filename
+        return hashlib.sha256(p.read_bytes()).hexdigest()[:10] if p.exists() else "0"
+
+    _css_v = _asset_hash("app.css")
+    _js_v = _asset_hash("app.js")
+    _index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    _index_html = re.sub(r'(/static/app\.css)(?:\?v=[^"]*)?', rf"\1?v={_css_v}", _index_html)
+    _index_html = re.sub(r'(/static/app\.js)(?:\?v=[^"]*)?', rf"\1?v={_js_v}", _index_html)
+
     @app.get("/")
     async def index():
-        return FileResponse(
-            STATIC_DIR / "index.html",
+        return HTMLResponse(
+            content=_index_html,
             headers={"Cache-Control": "no-store"},
         )
 
