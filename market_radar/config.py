@@ -16,10 +16,15 @@ class Config:
     poll_interval_seconds: int = 60
     default_bark_url: str = ""
     timezone_offset_hours: int = 8
+    cn_data_source: str = "auto"  # "auto" | "tencent" | "eastmoney"
+    cn_http_proxy: str = ""  # optional HTTP proxy used ONLY for eastmoney/tiantian domains
 
     def __post_init__(self):
         self.data_dir = Path(self.data_dir)
         self.poll_interval_seconds = max(15, int(self.poll_interval_seconds))
+        src = (self.cn_data_source or "auto").strip().lower()
+        self.cn_data_source = src if src in ("auto", "tencent", "eastmoney") else "auto"
+        self.cn_http_proxy = (self.cn_http_proxy or "").strip()
         if not self.session_secret:
             self.session_secret = self._load_or_create_secret()
 
@@ -52,4 +57,6 @@ class Config:
             poll_interval_seconds=int(os.environ.get("POLL_INTERVAL_SECONDS", "60")),
             default_bark_url=os.environ.get("BARK_URL", "").strip(),
             timezone_offset_hours=int(os.environ.get("TZ_OFFSET_HOURS", "8")),
+            cn_data_source=os.environ.get("CN_DATA_SOURCE", "auto").strip(),
+            cn_http_proxy=os.environ.get("CN_HTTP_PROXY", "").strip(),
         )

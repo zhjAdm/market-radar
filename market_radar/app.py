@@ -18,7 +18,7 @@ from .backtest import run_backtest
 from .config import Config
 from .engine import RadarEngine, market_status
 from .holidays import fetch_online_holidays, upcoming_holidays
-from .providers import MARKETS, PRESETS, fetch_bars, fetch_quote
+from .providers import MARKETS, PRESETS, configure_cn_provider, fetch_bars, fetch_quote
 from .quant import (
     QuantRepository,
     SnapshotStore,
@@ -85,6 +85,10 @@ def create_app(
         store.ensure_admin()
         owned_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15, read=20))
+        em_proxy_client = configure_cn_provider(
+            source=config.cn_data_source,
+            proxy_url=config.cn_http_proxy,
+        )
         engine = RadarEngine(
             store,
             config,
@@ -116,6 +120,9 @@ def create_app(
             await engine.stop()
             if owned_client:
                 await client.aclose()
+            if em_proxy_client is not None:
+                await em_proxy_client.aclose()
+                configure_cn_provider(source="auto", proxy_url="")
             quant_repo.close()
             store.close()
 

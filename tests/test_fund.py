@@ -12,7 +12,9 @@ from market_radar.config import Config
 from market_radar.engine import is_market_open, snapshot_line
 from market_radar.providers import (
     Bar,
+    EASTMONEY_BREAKER,
     Quote,
+    configure_cn_provider,
     fetch_fund_bars,
     fetch_fund_quote,
     to_fund_code,
@@ -95,6 +97,74 @@ async def test_fund_provider_intraday_estimate_fallback_and_bars():
         bars = await fetch_fund_bars(client, "110011", days=20)
         assert len(bars) == 20
         assert bars[0].open == bars[0].close == bars[0].high == bars[0].low
+
+
+@pytest.mark.asyncio
+async def test_fund_quote_falls_back_to_tencent_on_eastmoney_timeout():
+    def handler(req: httpx.Request):
+        url = str(req.url)
+        if "1234567.com.cn" in url or "eastmoney.com" in url:
+            raise httpx.ConnectTimeout("timeout")
+        if "qt.gtimg.cn/q=jj020603" in url:
+            raw = 'v_jj020603="020603~易方达中证红利低波动ETF联接发起式C~0.0000~0.0000~~1.1115~1.2105~0.4882~2026-12-04~";'
+            return httpx.Response(200, content=raw.encode("gbk"))
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        configure_cn_provider(source="auto")
+        q = await fetch_fund_quote(client, "020603")
+        assert q.symbol == "020603"
+        assert q.market == "fund"
+        assert q.name == "易方达中证红利低波动ETF联接发起式C"
+        assert q.price == 1.1115
+        assert q.change_pct == 0.49
+        assert q.date == "2026-12-04"
+
+
+@pytest.mark.asyncio
+async def test_eastmoney_circuit_breaker_and_tencent_source_switch(monkeypatch):
+    em_calls = 0
+
+    def handler(req: httpx.Request):
+        nonlocal em_calls
+        url = str(req.url)
+        if "1234567.com.cn" in url or "eastmoney.com" in url:
+            em_calls += 1
+            raise httpx.ConnectTimeout("timeout")
+        if "qt.gtimg.cn/q=jj020603" in url:
+            raw = 'v_jj020603="020603~测试红利C~0.0000~0.0000~~1.1115~1.2105~0.4882~2026-12-04~";'
+            return httpx.Response(200, content=raw.encode("gbk"))
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # 1. Auto mode: 1st call hits fundgz + lsjz (2 timeouts) -> trips breaker -> falls back to Tencent
+        configure_cn_provider(source="auto")
+        q1 = await fetch_fund_quote(client, "020603")
+        assert q1.price == 1.1115
+        assert em_calls == 2
+        assert EASTMONEY_BREAKER.is_open() is True
+
+        # 2. 2nd call skips EastMoney completely (0 new EastMoney calls!) and returns instantly via Tencent
+        q2 = await fetch_fund_quote(client, "020603")
+        assert q2.price == 1.1115
+        assert em_calls == 2
+
+        # 3. Explicit CN_DATA_SOURCE=tencent skips EastMoney from the very first call
+        em_calls = 0
+        configure_cn_provider(source="tencent")
+        q3 = await fetch_fund_quote(client, "020603")
+        assert q3.price == 1.1115
+        assert em_calls == 0
+
+        # Reset back to default auto
+        configure_cn_provider(source="auto")
+
+    # 4. Config.from_env parses CN_DATA_SOURCE and CN_HTTP_PROXY
+    monkeypatch.setenv("CN_DATA_SOURCE", "tencent")
+    monkeypatch.setenv("CN_HTTP_PROXY", "http://100.64.0.1:8888")
+    cfg = Config.from_env()
+    assert cfg.cn_data_source == "tencent"
+    assert cfg.cn_http_proxy == "http://100.64.0.1:8888"
 
 
 def test_smart_dca_and_fund_trailing_strategies_and_backtest():

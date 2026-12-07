@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import re
+import time
 
 import httpx
 
@@ -410,6 +411,119 @@ async def fetch_tencent_bars(client: httpx.AsyncClient, symbol: str, market: str
 # --- Off-exchange public funds (Tiantian / EastMoney) ---
 
 FUND_HEADERS = {"User-Agent": USER_AGENT, "Referer": "https://fundf10.eastmoney.com/"}
+FUND_FAST_TIMEOUT = httpx.Timeout(5.0, read=8.0)
+
+
+class EastMoneyBreaker:
+    """Short-circuits EastMoney/Tiantian requests after consecutive network timeouts."""
+
+    def __init__(self, threshold: int = 2, cooldown_seconds: int = 1800):
+        self.threshold = max(1, int(threshold))
+        self.cooldown_seconds = max(30, int(cooldown_seconds))
+        self._failures = 0
+        self._open_until = 0.0
+
+    def is_open(self) -> bool:
+        if self._open_until <= 0.0:
+            return False
+        if time.monotonic() >= self._open_until:
+            self._open_until = 0.0
+            self._failures = 0
+            return False
+        return True
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._open_until = 0.0
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self.threshold:
+            self._open_until = time.monotonic() + self.cooldown_seconds
+
+    def reset(self) -> None:
+        self._failures = 0
+        self._open_until = 0.0
+
+
+EASTMONEY_BREAKER = EastMoneyBreaker()
+_CN_DATA_SOURCE = "auto"  # "auto" | "tencent" | "eastmoney"
+_EM_PROXY_CLIENT: httpx.AsyncClient | None = None
+
+
+def configure_cn_provider(
+    *,
+    source: str = "auto",
+    proxy_url: str = "",
+) -> httpx.AsyncClient | None:
+    """Configure CN data source priority and optional scoped proxy for EastMoney/Tiantian only."""
+    global _CN_DATA_SOURCE, _EM_PROXY_CLIENT
+    src = (source or "auto").strip().lower()
+    _CN_DATA_SOURCE = src if src in ("auto", "tencent", "eastmoney") else "auto"
+    EASTMONEY_BREAKER.reset()
+    proxy = (proxy_url or "").strip()
+    if proxy:
+        _EM_PROXY_CLIENT = httpx.AsyncClient(
+            proxy=proxy,
+            timeout=FUND_FAST_TIMEOUT,
+        )
+    else:
+        _EM_PROXY_CLIENT = None
+    return _EM_PROXY_CLIENT
+
+
+def _skip_eastmoney() -> bool:
+    if _CN_DATA_SOURCE == "tencent":
+        return True
+    if _CN_DATA_SOURCE == "eastmoney":
+        return False
+    return EASTMONEY_BREAKER.is_open()
+
+
+def _em_client(default_client: httpx.AsyncClient) -> httpx.AsyncClient:
+    return _EM_PROXY_CLIENT if _EM_PROXY_CLIENT is not None else default_client
+
+
+async def fetch_tencent_fund_quote(client: httpx.AsyncClient, code: str) -> Quote:
+    """Fallback public fund quote via Tencent Finance (``qt.gtimg.cn/q=jj{code}``).
+
+    Works reliably on overseas/cloud servers when EastMoney endpoints time out.
+    """
+    resp = await client.get(
+        f"https://qt.gtimg.cn/q=jj{code}",
+        headers={"User-Agent": USER_AGENT},
+        timeout=FUND_FAST_TIMEOUT,
+    )
+    resp.raise_for_status()
+    text = resp.content.decode("gbk", errors="replace")
+    m = re.search(r'"([^"]*)"', text)
+    if not m or not m.group(1):
+        raise ValueError(f"腾讯接口未找到场外基金: {code}")
+    parts = m.group(1).split("~")
+    if len(parts) < 9:
+        raise ValueError(f"腾讯基金数据格式异常: {code}")
+    name = (parts[1] or code).strip()
+    # Prefer official unit NAV (parts[5]); use intraday estimate (parts[2]) only if > 0
+    est_price = float(parts[2]) if parts[2] not in ("", "-") else 0.0
+    nav_price = float(parts[5]) if parts[5] not in ("", "-") else 0.0
+    if est_price > 0:
+        price = est_price
+        chg = float(parts[3]) if parts[3] not in ("", "-") else 0.0
+    elif nav_price > 0:
+        price = nav_price
+        chg = float(parts[7]) if parts[7] not in ("", "-") else 0.0
+    else:
+        raise ValueError(f"腾讯基金缺少有效净值: {code}")
+    nav_date = str(parts[8] or "").strip()[:10] or None
+    return Quote(
+        symbol=code,
+        market="fund",
+        name=name,
+        price=round(price, 4),
+        change_pct=round(chg, 2),
+        currency="CNY",
+        date=nav_date,
+    )
 
 
 def to_fund_code(symbol: str) -> str:
@@ -439,81 +553,95 @@ async def fetch_fund_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
     """Fetch live intraday estimate (or latest official NAV fallback) for a Chinese public fund."""
     code = to_fund_code(symbol)
 
-    # 1. Try Tiantian intraday estimate endpoint (fast, includes gszzl & gsz).
-    try:
-        resp = await client.get(
-            f"https://fundgz.1234567.com.cn/js/{code}.js",
-            headers=FUND_HEADERS,
-        )
-        if resp.status_code == 200:
-            data = _parse_jsonp_object(resp.text)
-            gsz = data.get("gsz")
-            dwjz = data.get("dwjz")
-            price_raw = gsz if gsz not in (None, "", "-") else dwjz
-            if price_raw not in (None, "", "-"):
-                price = float(price_raw)
-                chg_raw = data.get("gszzl")
-                change_pct = float(chg_raw) if chg_raw not in (None, "", "-") else 0.0
-                gztime = str(data.get("gztime") or "").strip()
-                jzrq = str(data.get("jzrq") or "").strip()
-                trade_date = gztime[:10] if len(gztime) >= 10 else (jzrq[:10] if len(jzrq) >= 10 else None)
-                return Quote(
-                    symbol=code,
-                    market="fund",
-                    name=str(data.get("name") or code).strip(),
-                    price=round(price, 4),
-                    change_pct=round(change_pct, 2),
-                    currency="CNY",
-                    date=trade_date,
-                )
-    except (httpx.HTTPError, ValueError):
-        pass
+    if not _skip_eastmoney():
+        em = _em_client(client)
+        # 1. Try Tiantian intraday estimate endpoint (fast, includes gszzl & gsz).
+        try:
+            resp = await em.get(
+                f"https://fundgz.1234567.com.cn/js/{code}.js",
+                headers=FUND_HEADERS,
+                timeout=FUND_FAST_TIMEOUT,
+            )
+            if resp.status_code == 200:
+                data = _parse_jsonp_object(resp.text)
+                gsz = data.get("gsz")
+                dwjz = data.get("dwjz")
+                price_raw = gsz if gsz not in (None, "", "-") else dwjz
+                if price_raw not in (None, "", "-"):
+                    EASTMONEY_BREAKER.record_success()
+                    price = float(price_raw)
+                    chg_raw = data.get("gszzl")
+                    change_pct = float(chg_raw) if chg_raw not in (None, "", "-") else 0.0
+                    gztime = str(data.get("gztime") or "").strip()
+                    jzrq = str(data.get("jzrq") or "").strip()
+                    trade_date = gztime[:10] if len(gztime) >= 10 else (jzrq[:10] if len(jzrq) >= 10 else None)
+                    return Quote(
+                        symbol=code,
+                        market="fund",
+                        name=str(data.get("name") or code).strip(),
+                        price=round(price, 4),
+                        change_pct=round(change_pct, 2),
+                        currency="CNY",
+                        date=trade_date,
+                    )
+        except (httpx.TimeoutException, httpx.ConnectError):
+            EASTMONEY_BREAKER.record_failure()
+        except (httpx.HTTPError, ValueError):
+            pass
 
-    # 2. Fallback: official historical NAV list (works for QDII / bond funds without intraday estimate).
-    resp = await client.get(
-        "https://api.fund.eastmoney.com/f10/lsjz",
-        params={"fundCode": code, "pageIndex": 1, "pageSize": 2},
-        headers=FUND_HEADERS,
-    )
-    resp.raise_for_status()
-    payload = resp.json() or {}
-    rows = ((payload.get("Data") or {}).get("LSJZList")) or []
-    if not rows:
-        raise ValueError(f"未找到场外基金净值: {code}")
-    latest = rows[0]
-    nav_str = latest.get("DWJZ")
-    if not nav_str:
-        raise ValueError(f"基金缺少有效净值: {code}")
-    price = float(nav_str)
-    chg_str = latest.get("JZZZL")
-    if chg_str not in (None, "", "-"):
-        change_pct = float(chg_str)
-    elif len(rows) >= 2 and rows[1].get("DWJZ"):
-        prev = float(rows[1]["DWJZ"])
-        change_pct = (price - prev) / prev * 100.0 if prev > 0 else 0.0
-    else:
-        change_pct = 0.0
-    fund_name = code
-    try:
-        pz = await client.get(
-            f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
-            headers=FUND_HEADERS,
-        )
-        if pz.status_code == 200:
-            m = re.search(r'var\s+fS_name\s*=\s*"([^"]+)"', pz.text)
-            if m and m.group(1).strip():
-                fund_name = m.group(1).strip()
-    except httpx.HTTPError:
-        pass
-    return Quote(
-        symbol=code,
-        market="fund",
-        name=fund_name,
-        price=round(price, 4),
-        change_pct=round(change_pct, 2),
-        currency="CNY",
-        date=str(latest.get("FSRQ") or "")[:10] or None,
-    )
+        # 2. Fallback: EastMoney official historical NAV list (QDII / bond funds).
+        if not _skip_eastmoney():
+            try:
+                resp = await em.get(
+                    "https://api.fund.eastmoney.com/f10/lsjz",
+                    params={"fundCode": code, "pageIndex": 1, "pageSize": 2},
+                    headers=FUND_HEADERS,
+                    timeout=FUND_FAST_TIMEOUT,
+                )
+                resp.raise_for_status()
+                payload = resp.json() or {}
+                rows = ((payload.get("Data") or {}).get("LSJZList")) or []
+                if rows and rows[0].get("DWJZ"):
+                    EASTMONEY_BREAKER.record_success()
+                    latest = rows[0]
+                    price = float(latest["DWJZ"])
+                    chg_str = latest.get("JZZZL")
+                    if chg_str not in (None, "", "-"):
+                        change_pct = float(chg_str)
+                    elif len(rows) >= 2 and rows[1].get("DWJZ"):
+                        prev = float(rows[1]["DWJZ"])
+                        change_pct = (price - prev) / prev * 100.0 if prev > 0 else 0.0
+                    else:
+                        change_pct = 0.0
+                    fund_name = code
+                    try:
+                        pz = await em.get(
+                            f"https://fund.eastmoney.com/pingzhongdata/{code}.js",
+                            headers=FUND_HEADERS,
+                            timeout=httpx.Timeout(4.0, read=6.0),
+                        )
+                        if pz.status_code == 200:
+                            m = re.search(r'var\s+fS_name\s*=\s*"([^"]+)"', pz.text)
+                            if m and m.group(1).strip():
+                                fund_name = m.group(1).strip()
+                    except httpx.HTTPError:
+                        pass
+                    return Quote(
+                        symbol=code,
+                        market="fund",
+                        name=fund_name,
+                        price=round(price, 4),
+                        change_pct=round(change_pct, 2),
+                        currency="CNY",
+                        date=str(latest.get("FSRQ") or "")[:10] or None,
+                    )
+            except (httpx.TimeoutException, httpx.ConnectError):
+                EASTMONEY_BREAKER.record_failure()
+            except (httpx.HTTPError, ValueError):
+                pass
+
+    # 3. Final fallback (or direct route when breaker is open / CN_DATA_SOURCE=tencent): Tencent Finance.
+    return await fetch_tencent_fund_quote(client, code)
 
 
 def _extract_js_array(text: str, var_name: str) -> list:
@@ -640,8 +768,15 @@ async def fetch_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Qu
     if market == "fund":
         return await fetch_fund_quote(client, symbol)
     if market == "cn":
+        if _skip_eastmoney():
+            return await fetch_tencent_quote(client, symbol, market)
         try:
-            return await fetch_cn_quote(client, symbol)
+            q = await fetch_cn_quote(_em_client(client), symbol)
+            EASTMONEY_BREAKER.record_success()
+            return q
+        except (httpx.TimeoutException, httpx.ConnectError):
+            EASTMONEY_BREAKER.record_failure()
+            return await fetch_tencent_quote(client, symbol, market)
         except httpx.HTTPError:
             return await fetch_tencent_quote(client, symbol, market)
     try:
@@ -654,10 +789,26 @@ async def fetch_quote(client: httpx.AsyncClient, symbol: str, market: str) -> Qu
 
 async def fetch_bars(client: httpx.AsyncClient, symbol: str, market: str, days: int = 1300) -> list[Bar]:
     if market == "fund":
-        return await fetch_fund_bars(client, symbol, days)
-    if market == "cn":
+        if _skip_eastmoney():
+            return []
         try:
-            return await fetch_cn_bars(client, symbol, days)
+            bars = await fetch_fund_bars(_em_client(client), symbol, days)
+            if bars:
+                EASTMONEY_BREAKER.record_success()
+            return bars
+        except (httpx.TimeoutException, httpx.ConnectError):
+            EASTMONEY_BREAKER.record_failure()
+            return []
+    if market == "cn":
+        if _skip_eastmoney():
+            return await fetch_tencent_bars(client, symbol, market, days)
+        try:
+            bars = await fetch_cn_bars(_em_client(client), symbol, days)
+            EASTMONEY_BREAKER.record_success()
+            return bars
+        except (httpx.TimeoutException, httpx.ConnectError):
+            EASTMONEY_BREAKER.record_failure()
+            return await fetch_tencent_bars(client, symbol, market, days)
         except httpx.HTTPError:
             return await fetch_tencent_bars(client, symbol, market, days)
     try:
