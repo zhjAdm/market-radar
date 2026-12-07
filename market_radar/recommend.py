@@ -655,26 +655,37 @@ def simulate_averaging_down(
     add_amount: float | None = None,
     add_price: float | None = None,
     target_loss_pct: float | None = None,
+    fee_rate_pct: float | None = None,
 ) -> dict:
     """Forward or reverse averaging-down (补仓摊薄成本) simulator.
 
     - Forward mode (``add_amount`` given): compute new avg cost, new PnL%, and new breakeven gain%.
     - Reverse mode (``target_loss_pct`` given, positive number like 5.0 meaning -5%): compute
       required capital and shares to narrow floating loss to ``-target_loss_pct``.
+    - ``fee_rate_pct`` (optional, e.g. ``0.15`` for 0.15% fund subscription fee): accounts for
+      out-of-pocket fee so new average cost reflects true total cost.
     """
     shares = float(shares or 0)
     avg_cost = float(avg_cost or 0)
     cur_px = float(current_price or 0)
     buy_px = float(add_price) if add_price is not None and float(add_price) > 0 else cur_px
+    fee_pct = float(fee_rate_pct) if fee_rate_pct is not None and str(fee_rate_pct) != "" else 0.0
 
     if shares <= 0 or avg_cost <= 0 or cur_px <= 0 or buy_px <= 0:
         raise ValueError("持仓份额、成本价、现价与补仓价必须大于 0")
+    if fee_pct < 0 or fee_pct >= 10.0:
+        raise ValueError("申购/交易费率必须在 0% 到 10% 之间")
+
+    mkt = str(market or "cn").lower()
+    is_exchange = mkt in ("cn",)
+    is_fund = mkt == "fund"
+    is_hk = mkt == "hk"
+    fee_rate = fee_pct / 100.0
+    eff_buy_px = buy_px * (1.0 + fee_rate)
 
     old_cost_amt = shares * avg_cost
     old_pnl_pct = (cur_px / avg_cost - 1.0) * 100.0
     old_breakeven_pct = max(0.0, (avg_cost / cur_px - 1.0) * 100.0)
-
-    is_exchange = market in ("cn",)
 
     if target_loss_pct is not None and add_amount is None:
         tgt_loss = abs(float(target_loss_pct))
@@ -685,27 +696,35 @@ def simulate_averaging_down(
         if denom <= 0:
             raise ValueError("目标浮亏比例无效")
         target_cost = cur_px / denom
-        if buy_px >= target_cost:
-            raise ValueError(f"补仓价 ({buy_px:.3f}) 高于或等于目标成本价 ({target_cost:.3f})，无法通过补仓达到该目标")
-        raw_need_shares = shares * (avg_cost - target_cost) / (target_cost - buy_px)
+        if eff_buy_px >= target_cost:
+            raise ValueError(
+                f"含费补仓价 ({eff_buy_px:.4f}) 高于或等于目标成本价 ({target_cost:.4f})，无法通过补仓达到该目标"
+            )
+        raw_need_shares = shares * (avg_cost - target_cost) / (target_cost - eff_buy_px)
         if is_exchange:
             need_shares = float(max(100, int((raw_need_shares + 99.9999) // 100) * 100))
         else:
             need_shares = round(raw_need_shares, 2)
-        add_amount = round(need_shares * buy_px, 2)
+        gross_amt = round(need_shares * eff_buy_px, 2)
+        fee_amount = round(gross_amt - need_shares * buy_px, 2) if fee_rate > 0 else 0.0
+        add_amount = gross_amt
         add_shares = need_shares
         mode = "reverse"
     else:
         amt = float(add_amount or 0)
         if amt <= 0:
             raise ValueError("补仓金额必须大于 0")
-        raw_shares = amt / buy_px
+        raw_shares = amt / eff_buy_px
         if is_exchange:
             lot_shares = int(raw_shares // 100) * 100
             add_shares = float(lot_shares) if lot_shares >= 100 else round(raw_shares, 2)
-            actual_amt = round(add_shares * buy_px, 2)
+            trade_amt = add_shares * buy_px
+            fee_amount = round(trade_amt * fee_rate, 2) if fee_rate > 0 else 0.0
+            actual_amt = round(trade_amt + fee_amount, 2)
         else:
-            add_shares = round(raw_shares, 2)
+            net_amt = amt / (1.0 + fee_rate)
+            add_shares = round(net_amt / buy_px, 2)
+            fee_amount = round(amt - net_amt, 2) if fee_rate > 0 else 0.0
             actual_amt = round(amt, 2)
         add_amount = actual_amt
         mode = "forward"
@@ -721,6 +740,10 @@ def simulate_averaging_down(
     warnings: list[str] = []
     if is_exchange and add_shares < 100:
         warnings.append("A股/ETF 场内买入最低 100 股/份，当前金额不足 1 手，已按理论份额试算")
+    if is_hk:
+        warnings.append("港股每手股数因标的而异，当前按理论股数试算，实际下单请按每手股数对齐")
+    if is_fund and fee_pct >= 1.0:
+        warnings.append(f"申购费率较高（{fee_pct:.2f}%），建议核对渠道 1 折费率或评估 C 类份额")
     if add_amount > old_cost_amt:
         warnings.append(f"本次补仓金额（¥{add_amount:.0f}）超过原持仓成本（¥{old_cost_amt:.0f}），注意单标的仓位过重风险")
     if new_breakeven_pct >= 25.0:
@@ -728,9 +751,12 @@ def simulate_averaging_down(
 
     return {
         "mode": mode,
+        "market": mkt,
         "add_price": round(buy_px, 4),
         "add_amount": round(add_amount, 2),
         "add_shares": round(add_shares, 2),
+        "fee_rate_pct": round(fee_pct, 4),
+        "fee_amount": round(fee_amount, 2),
         "old_avg_cost": round(avg_cost, 4),
         "new_avg_cost": round(new_avg_cost, 4),
         "cost_drop": round(cost_drop, 4),
@@ -747,12 +773,322 @@ def simulate_averaging_down(
     }
 
 
+def _extract_fund_lock_info(holding: dict) -> dict:
+    """Extract FIFO 7-day lock status for an off-exchange mutual fund holding."""
+    holding_days = holding.get("holding_days")
+    fund_lots = holding.get("fund_lots")
+    if isinstance(fund_lots, dict):
+        free_sh = float(fund_lots.get("free_shares") or 0)
+        locked_sh = float(fund_lots.get("locked_shares") or 0)
+        return {
+            "has_lots": True,
+            "free_shares": round(free_sh, 2),
+            "locked_shares": round(locked_sh, 2),
+            "all_locked": free_sh <= 1e-6 and locked_sh > 1e-6,
+            "partial_locked": free_sh > 1e-6 and locked_sh > 1e-6,
+            "next_unlock_date": fund_lots.get("next_unlock_date"),
+            "next_unlock_days": int(fund_lots.get("next_unlock_days") or 0),
+        }
+    all_locked = bool(holding_days is not None and holding_days < 7)
+    return {
+        "has_lots": False,
+        "free_shares": 0.0 if all_locked else round(float(holding.get("shares") or 0), 2),
+        "locked_shares": round(float(holding.get("shares") or 0), 2) if all_locked else 0.0,
+        "all_locked": all_locked,
+        "partial_locked": False,
+        "next_unlock_date": None,
+        "next_unlock_days": max(1, 7 - int(holding_days)) if all_locked and holding_days is not None else 0,
+    }
+
+
+def _build_fund_recovery_plans(
+    *,
+    shares: float,
+    avg_cost: float,
+    cur_px: float,
+    cost_amt: float,
+    loss_abs: float,
+    verdict: str,
+    lock_info: dict,
+) -> list[dict]:
+    """Build 4 quantified recovery plans tailored to off-exchange mutual fund rules."""
+    free_sh = lock_info["free_shares"]
+    locked_sh = lock_info["locked_shares"]
+    all_locked = lock_info["all_locked"]
+    partial_locked = lock_info["partial_locked"]
+    unlock_date = lock_info["next_unlock_date"]
+    unlock_days = lock_info["next_unlock_days"]
+
+    # Plan 1: Smart DCA / staged subscription (replaces intraday T)
+    dca_tranche = max(100.0, round(cost_amt * 0.10, 0))
+    dca_5_total = dca_tranche * 5
+    dca_new_shares = shares + dca_5_total / cur_px
+    dca_new_cost = (cost_amt + dca_5_total) / dca_new_shares if dca_new_shares > 0 else avg_cost
+
+    # Plan 2: Rebound trim / fund conversion using >=7-day penalty-free shares
+    rebound1_px = round(cur_px * 1.10, 4)
+    rebound2_px = round(cur_px * 1.20, 4)
+    if all_locked:
+        unlock_hint = (
+            f"（预计 {unlock_date} / 约 {unlock_days} 天后免罚）"
+            if unlock_date
+            else (f"（约 {unlock_days} 天后免罚）" if unlock_days > 0 else "")
+        )
+        plan2_steps = (
+            f"当前全部 {shares:g} 份均未满 7 天{unlock_hint}，此时赎回/转换将触发 1.5% 惩罚性赎回费，严禁盲目割肉；"
+            f"待满 7 天后，若净值反弹至 {rebound1_px}（+10%）/ {rebound2_px}（+20%），"
+            "分两批各转换 25% 份额至同公司宽基、红利或短债基金（省赎回在途时间与二次申购费）。"
+        )
+    elif partial_locked:
+        trim_sh = round(min(free_sh * 0.5, shares * 0.25), 2)
+        reclaimed = round(trim_sh * rebound1_px + trim_sh * rebound2_px, 2)
+        lock_note = f"其余 {locked_sh:g} 份未满 7 天（预计 {unlock_date} 解锁）切勿提前赎回" if unlock_date else f"其余 {locked_sh:g} 份未满 7 天切勿提前赎回"
+        plan2_steps = (
+            f"当前已满 7 天免罚份额为 {free_sh:g} 份：设反弹至 {rebound1_px}（+10%）和 {rebound2_px}（+20%）"
+            f"分两批各减仓/转换 {trim_sh:g} 份（约 ¥{reclaimed:.0f}），优先使用同公司「基金转换」转入稳健宽基或债基；"
+            f"{lock_note}。"
+        )
+    else:
+        trim_sh = round(shares * 0.25, 2)
+        reclaimed = round(trim_sh * rebound1_px + trim_sh * rebound2_px, 2)
+        plan2_steps = (
+            f"当前份额已满 7 天免惩罚费：设两档反弹减仓，净值涨至 {rebound1_px}（+10%）减/转 {trim_sh:g} 份，"
+            f"涨至 {rebound2_px}（+20%）再减/转 {trim_sh:g} 份（合计约 ¥{reclaimed:.0f}），"
+            "优先走同基金公司「基金转换」切入宽基/红利/债基，T+1 确认且省去赎回再买在途损耗。"
+        )
+
+    # Plan 3: Wide-band swing (>=10% wave, strictly on >=7-day shares)
+    usable_swing_sh = free_sh if (lock_info["has_lots"] and free_sh > 0) else shares
+    swing_sh = round(min(usable_swing_sh, shares * 0.35), 2)
+    # Net ~9.5% after typical ~0.5% round-trip subscription/redemption friction
+    net_gain_per_wave = round(swing_sh * cur_px * 0.095, 2)
+    cost_drop_per_wave = round(net_gain_per_wave / shares, 4) if shares > 0 else 0.0
+    waves_needed = int(round((avg_cost - cur_px) / cost_drop_per_wave)) if cost_drop_per_wave > 0 else 0
+    if all_locked or swing_sh <= 0:
+        plan3_steps = (
+            "场外基金无法盘中做 T 且按收盘未知价成交，5% 小波段易被申赎费与滑点吞噬；"
+            "待持有满 7 天后，再以约 35% 份额做 ≥10% 的大波段高抛低吸（15:00 前提交赎回/申购），严守 7 天免罚红线。"
+        )
+    else:
+        plan3_steps = (
+            f"场外基金不可盘中做 T，应拉宽至 ≥10% 大波段：仅用已满 7 天的约 {swing_sh:g} 份（≤35%仓位）逢大涨高抛、回落低吸；"
+            f"扣除约 0.5% 往返费率后，每完成 1 次大波段约降本 ¥{net_gain_per_wave:.0f}（单位净值成本降 {cost_drop_per_wave:.4f}，"
+            f"完全靠波段约需 {waves_needed} 次），务必在交易日 15:00 前操作且切忌不满 7 天卖出。"
+        )
+
+    # Plan 4: Fund health check & defense line
+    guard_px = round(cur_px * 0.85, 4)
+
+    return [
+        {
+            "key": "fund_smart_dca",
+            "title": "方案一：低位阶梯定投 / 跌加涨减（替代短线做 T）",
+            "fit": "适合看好长期逻辑、能按周/双周持续投入的基金持仓",
+            "recommended": verdict in ("staged_add", "wait_observe"),
+            "steps": (
+                f"将补仓资金拆为 5 笔（每笔约 ¥{dca_tranche:.0f}），按周/双周或净值每再跌 5% 申购 1 笔；"
+                f"若低位完成 5 笔定投（累计 ¥{dca_5_total:.0f}），可将平均成本从 {avg_cost:.4f} 摊薄至约 {dca_new_cost:.4f}。"
+                "建议交易日 15:00 前结合盘中估值下单，估值分位 <30% 时可加倍定投。"
+            ),
+        },
+        {
+            "key": "fund_rebound_convert",
+            "title": "方案二：满 7 天份额反弹减仓 / 基金转换（免惩罚费换血）",
+            "fit": "适合高位被套、深套或想切换赛道/降低波动的基金持仓",
+            "recommended": verdict in ("avoid_add", "deep_caution"),
+            "steps": plan2_steps,
+        },
+        {
+            "key": "fund_wide_swing",
+            "title": "方案三：宽波段高抛低吸（≥10% 振幅，严守 7 天红线）",
+            "fit": "适合不想追加总资金、标的属于高波动行业/主题基且已满 7 天",
+            "recommended": verdict == "deep_caution" and not all_locked,
+            "steps": plan3_steps,
+        },
+        {
+            "key": "fund_guard_check",
+            "title": "方案四：基金体检 + 重设防线（避开 7 天惩罚期）",
+            "fit": "深套时先核查基金本身是否失效，再决定守还是换",
+            "recommended": loss_abs >= 15.0,
+            "steps": (
+                f"先区分类型体检：指数基看跟踪指数估值与景气度，主动基核查是否更换基金经理、风格漂移或近 1 年持续跑输基准；"
+                f"同时以现净值下方 -15%（约 {guard_px}）设新底线，若跌破且基本面恶化，待满 7 天后在 15:00 前果断减半或转换。"
+            ),
+        },
+    ]
+
+
+def _build_overseas_recovery_plans(
+    *,
+    market: str,
+    shares: float,
+    avg_cost: float,
+    cur_px: float,
+    loss_abs: float,
+    verdict: str,
+) -> list[dict]:
+    """Build 4 quantified recovery plans tailored to US/HK T+0 & no-price-limit rules."""
+    t_shares = round(shares * 0.4, 2)
+    swing_gain_per_t = round(t_shares * cur_px * 0.06, 2)
+    cost_drop_per_t = round(swing_gain_per_t / shares, 4) if shares > 0 else 0.0
+    t_count_needed = int(round((avg_cost - cur_px) / cost_drop_per_t)) if cost_drop_per_t > 0 else 0
+
+    rebound1_px = round(cur_px * 1.10, 3)
+    rebound2_px = round(cur_px * 1.20, 3)
+    trim_shares = round(shares * 0.25, 2)
+    reclaimed_cash = round(trim_shares * rebound1_px + trim_shares * rebound2_px, 2)
+    guard_px = round(cur_px * 0.88, 3)
+    hk_lot_note = "（港股请按该标的每手股数对齐）" if market == "hk" else ""
+
+    return [
+        {
+            "key": "overseas_t0_swing",
+            "title": "方案一：T+0 波段降本（无需强留底仓）",
+            "fit": "适合港美股高波动标的，利用 T+0 机制日内或短波段降成本",
+            "recommended": verdict in ("avoid_add", "deep_caution"),
+            "steps": (
+                f"港美股支持 T+0 回转交易，可用约 {t_shares:g} 股（40%仓位）{hk_lot_note}做 6% 价差波段；"
+                f"每成功做 1 次约降本 {swing_gain_per_t:.0f}（每股降 {cost_drop_per_t:.3f}），"
+                f"做 5 次可把成本降至 {max(cur_px, avg_cost - cost_drop_per_t * 5):.3f}（完全靠波段约需 {t_count_needed} 次）。"
+            ),
+        },
+        {
+            "key": "rebound_switch",
+            "title": "方案二：反弹分批减仓 + 换仓稳健 ETF（止血换血）",
+            "fit": "适合深套或偏高位被套、不愿死磕单只个股的情况",
+            "recommended": verdict in ("avoid_add", "deep_caution"),
+            "steps": (
+                f"设两档反弹减仓：涨至 {rebound1_px}（+10%）减 {trim_shares:g} 股，涨至 {rebound2_px}（+20%）再减 {trim_shares:g} 股{hk_lot_note}，"
+                f"预计回笼约 {reclaimed_cash:.0f} 转入宽基/红利/黄金 ETF，用组合收益覆盖单标的亏损。"
+            ),
+        },
+        {
+            "key": "staged_avg",
+            "title": "方案三：严格条件左侧分批补仓（控仓摊薄）",
+            "fit": "仅适合财报/基本面无硬伤且价格回落至低分位/超卖区时",
+            "recommended": verdict == "staged_add",
+            "steps": (
+                "前置条件：等近 5 年分位 < 30% 或 RSI < 30 企稳后再分 2–3 批介入（每再跌 6%–10% 补一笔），"
+                "单次补仓不超过原投入的 25%–50%，财报发布前严禁重仓博弈。"
+            ),
+        },
+        {
+            "key": "overseas_hard_stop",
+            "title": "方案四：严格硬止损防线（无涨跌停保护）",
+            "fit": "港美股无单日涨跌幅限制，必须用条件止损单防范跳空深跌",
+            "recommended": loss_abs >= 12.0 or verdict == "avoid_add",
+            "steps": (
+                f"港美股缺乏涨跌停缓冲，建议以现价 {cur_px} 下方 -12%（约 {guard_px}）或关键支撑位在券商端挂条件止损单，"
+                "跌破则果断减半或离场，避免业绩雷/流动性冲击导致本金大幅回撤。"
+            ),
+        },
+    ]
+
+
+_PLAN_SHORT_TITLES: dict[str, str] = {
+    "fund_smart_dca": "低位阶梯定投",
+    "fund_rebound_convert": "满7天反弹转换",
+    "fund_wide_swing": "满7天宽波段降本",
+    "fund_guard_check": "基金体检+守7天防线",
+    "overseas_t0_swing": "T+0 波段降本",
+    "overseas_hard_stop": "挂条件硬止损防线",
+    "swing_t": "底仓波段做 T",
+    "rebound_switch": "反弹分批换仓",
+    "staged_avg": "低位左侧分批补仓",
+    "new_guard": "重设止损防线",
+}
+
+
+def _select_best_recovery_plan(
+    *,
+    strategy_profile: str,
+    recovery_plans: list[dict],
+    loss_abs: float,
+    breakeven_pct: float,
+    is_high: bool,
+    is_low: bool,
+    lock_info: dict | None = None,
+) -> tuple[dict, list[dict]]:
+    """Select the single optimal recovery plan for the current losing holding and order plans accordingly."""
+    by_key = {p["key"]: p for p in recovery_plans}
+
+    if strategy_profile == "fund":
+        all_locked = bool(lock_info and lock_info.get("all_locked"))
+        if all_locked:
+            if is_low:
+                best_key = "fund_smart_dca"
+                why_best = "当前全部份额未满 7 天（强卖将亏 1.5% 惩罚费），且净值处于低位区间，最优解是不割肉、改用小额阶梯定投摊薄成本。"
+            else:
+                best_key = "fund_guard_check"
+                why_best = "当前全部份额未满 7 天，此时赎回/转换将白亏 1.5% 惩罚费；最优解是先按兵不动完成基金体检，设好满 7 天后的防线与转换预案。"
+        elif is_high:
+            best_key = "fund_rebound_convert"
+            why_best = "当前净值仍处相对高位区间，越跌越买风险高；最优解是利用已满 7 天免罚份额逢反弹分批做基金转换，止血换血。"
+        elif loss_abs >= 30.0:
+            best_key = "fund_rebound_convert"
+            why_best = f"当前属重度深套（原地回本需涨 +{breakeven_pct:.1f}%），单靠补仓资金占用极大；最优解是先体检，利用满 7 天份额逢反弹分批转换至稳健标的。"
+        elif is_low and loss_abs >= 5.0:
+            best_key = "fund_smart_dca"
+            why_best = "当前处于相对低位/超卖区且公募基金无整手限制，最优解是低位阶梯定投（跌加涨减），用最高资金效率摊薄单位净值成本。"
+        elif loss_abs >= 15.0:
+            best_key = "fund_wide_swing"
+            why_best = "当前属深度浮亏但尚未到极端低吸区，盲目追加总资金性价比低；最优解是用已满 7 天份额做 ≥10% 宽波段高抛低吸降本。"
+        else:
+            best_key = "fund_smart_dca"
+            why_best = "当前属轻度/中度回撤且未到极端区间，无需恐慌割肉；最优解是保持小额定投或在回调至低分位时分批申购。"
+    elif strategy_profile == "overseas":
+        if is_high:
+            best_key = "rebound_switch"
+            why_best = "当前价格仍处相对高位，港美股无涨跌停保护；最优解是逢反弹分批减仓换入稳健 ETF，并同步挂好条件止损单。"
+        elif loss_abs >= 25.0:
+            best_key = "overseas_hard_stop"
+            why_best = f"港美股无单日涨跌幅限制且已深度浮亏（回本需涨 +{breakeven_pct:.1f}%），最优解是先挂券商条件硬止损守住底线，再伺机反弹换仓。"
+        elif is_low and loss_abs >= 5.0:
+            best_key = "staged_avg"
+            why_best = "当前处于相对低位/超卖区，最优解是严控仓位左侧分批补仓，待企稳后快速拉低持仓成本。"
+        else:
+            best_key = "overseas_t0_swing"
+            why_best = "当前尚未到极端低吸区且不想盲目追加总资金，最优解是利用港美股 T+0 机制做波段降本。"
+    else:
+        if is_high:
+            best_key = "rebound_switch"
+            why_best = "当前仍处相对高位区间，盲目补仓易放大亏损；最优解是逢反弹分批减仓并换入宽基/红利/黄金等稳健资产。"
+        elif loss_abs >= 30.0:
+            best_key = "rebound_switch"
+            why_best = f"当前属重度深套（回本需涨 +{breakeven_pct:.1f}%），靠补仓摊薄资金效率极低；最优解是逢反弹分批减仓换血，用组合收益覆盖单标的亏损。"
+        elif is_low and loss_abs >= 5.0:
+            best_key = "staged_avg"
+            why_best = "当前处于低分位/超卖区间，最优解是按严格条件左侧分批补仓（每跌 5%–8% 补一笔），以最小资金最快拉低成本。"
+        else:
+            best_key = "swing_t"
+            why_best = "当前未到极端低吸区、不建议盲目追加总资金；最优解是保留底仓做 5% 价差波段做 T，在不增加总投入的前提下逐步降本。"
+
+    chosen = by_key.get(best_key) or recovery_plans[0]
+    ordered_plans: list[dict] = []
+    for p in recovery_plans:
+        is_best = p["key"] == chosen["key"]
+        item = {**p, "is_best": is_best, "recommended": is_best or bool(p.get("recommended"))}
+        if is_best:
+            ordered_plans.insert(0, item)
+        else:
+            ordered_plans.append(item)
+
+    best_plan = {
+        "key": chosen["key"],
+        "title": chosen["title"],
+        "short_title": _PLAN_SHORT_TITLES.get(chosen["key"], chosen["title"]),
+        "why_best": why_best,
+        "steps": chosen["steps"],
+    }
+    return best_plan, ordered_plans
+
+
 def diagnose_losing_holding(
     holding: dict,
     percentile: float | None = None,
     snap: dict | None = None,
 ) -> dict | None:
-    """Diagnose a losing holding: breakeven math, stop-loss vs averaging-down verdict, and 3 preset plans."""
+    """Diagnose a losing holding: breakeven math, market-aware verdict, presets, and 4 recovery plans."""
     snap = snap or {}
     pnl_pct = holding.get("pnl_pct")
     last_price = holding.get("last_price")
@@ -765,11 +1101,30 @@ def diagnose_losing_holding(
     if pnl_pct >= 0:
         return None
 
+    mkt = str(holding.get("market") or "cn").lower()
+    is_fund = mkt == "fund"
+    is_overseas = mkt in ("us", "hk")
+    is_exchange = mkt == "cn"
+
+    if is_fund:
+        strategy_profile = "fund"
+        profile_label = "场外公募基金规则（未知价 / T+1 / 7天红线）"
+    elif is_overseas:
+        strategy_profile = "overseas"
+        profile_label = "港美股规则（T+0 / 无涨跌停）"
+    elif is_exchange:
+        strategy_profile = "cn"
+        profile_label = "A股 / 场内ETF规则（100份整手 / T+1）"
+    else:
+        strategy_profile = "other"
+        profile_label = "通用标的规则"
+
     cur_px = float(last_price)
     loss_abs = abs(float(pnl_pct))
     breakeven_pct = round((avg_cost / cur_px - 1.0) * 100.0, 2)
     rsi = snap.get("rsi14")
     trend = snap.get("trend")
+    lock_info = _extract_fund_lock_info(holding) if is_fund else None
 
     if loss_abs >= 30.0:
         severity = "重度深套"
@@ -787,6 +1142,14 @@ def diagnose_losing_holding(
         reasons.append(f"RSI14={rsi:.1f}")
     if trend:
         reasons.append(f"趋势：{trend}")
+    if is_fund and lock_info is not None:
+        if lock_info["all_locked"]:
+            u_hint = f"，预计 {lock_info['next_unlock_date']} 起免罚" if lock_info["next_unlock_date"] else ""
+            reasons.append(f"全部份额未满7天（赎回收1.5%惩罚费{u_hint}）")
+        elif lock_info["partial_locked"]:
+            reasons.append(f"免罚可赎 {lock_info['free_shares']:g} 份 / 未满7天 {lock_info['locked_shares']:g} 份")
+        elif lock_info["has_lots"] and lock_info["free_shares"] > 0:
+            reasons.append(f"全部 {lock_info['free_shares']:g} 份已满7天（免惩罚费）")
 
     is_high = (percentile is not None and percentile >= 65) or (rsi is not None and rsi >= 60)
     is_low = (percentile is not None and percentile <= 30) or (rsi is not None and rsi <= 35)
@@ -795,22 +1158,34 @@ def diagnose_losing_holding(
         verdict = "avoid_add"
         verdict_label = "🚫 偏高位被套：不建议盲目补仓"
         tone = "warn"
-        suggestion = "当前价格仍处相对高位区间，盲目补仓容易放大亏损；建议严格遵守止损线，或等待回调至低分位/超卖区再评估。"
+        if is_fund:
+            suggestion = "当前净值仍处相对高位区间，盲目加仓容易放大回撤；建议先暂停手动补仓，待满 7 天后逢反弹减仓/转换，或等回调至低分位再开启定投。"
+        else:
+            suggestion = "当前价格仍处相对高位区间，盲目补仓容易放大亏损；建议严格遵守止损线，或等待回调至低分位/超卖区再评估。"
     elif loss_abs >= 25.0:
         verdict = "deep_caution"
         verdict_label = "⚠️ 深度浮亏：先查逻辑再定去留"
         tone = "warn"
-        suggestion = f"回本需涨 +{breakeven_pct:.1f}%，单纯靠补仓解套资金占用极大。建议先确认标的/行业未发生基本面恶化，必要时逢反弹分批换仓。"
+        if is_fund:
+            suggestion = f"回本需涨 +{breakeven_pct:.1f}%，单纯一次性重仓补仓资金占用极大。建议先核查跟踪指数估值或基金经理是否跑输基准，优先用低位小额定投摊薄，或待满 7 天后逢反弹分批基金转换。"
+        else:
+            suggestion = f"回本需涨 +{breakeven_pct:.1f}%，单纯靠补仓解套资金占用极大。建议先确认标的/行业未发生基本面恶化，必要时逢反弹分批换仓。"
     elif is_low and loss_abs >= 5.0:
         verdict = "staged_add"
-        verdict_label = "🟢 低位超卖：可考虑分批补仓摊薄"
+        verdict_label = "🟢 低位超卖：可考虑分批定投/申购摊薄" if is_fund else "🟢 低位超卖：可考虑分批补仓摊薄"
         tone = "good"
-        suggestion = "当前处于相对低位/超卖区，可将计划补仓资金拆为 2–3 批（如每再跌 5% 补一笔），同时控制单标的仓位上限。"
+        if is_fund:
+            suggestion = "当前处于相对低位/超卖区，适合将计划资金拆为 3–5 笔阶梯定投或每跌 5% 申购一笔（15:00 前下单），切忌单次重仓梭哈。"
+        else:
+            suggestion = "当前处于相对低位/超卖区，可将计划补仓资金拆为 2–3 批（如每再跌 5% 补一笔），同时控制单标的仓位上限。"
     else:
         verdict = "wait_observe"
         verdict_label = "⏸️ 暂缓补仓：继续观察信号"
         tone = "neutral"
-        suggestion = "浮亏幅度或估值分位尚未到极端低吸区，建议耐心等待更明确的超卖信号，或按既定止损线管理风险。"
+        if is_fund:
+            suggestion = "浮亏幅度或估值分位尚未到极端低吸区，建议保持小额定投或暂缓手动加仓，避免不满 7 天频繁申赎产生高额费率损耗。"
+        else:
+            suggestion = "浮亏幅度或估值分位尚未到极端低吸区，建议耐心等待更明确的超卖信号，或按既定止损线管理风险。"
 
     presets: list[dict] = []
     for label, ratio in (("轻仓补 25%", 0.25), ("中仓补 50%", 0.50), ("等额补 100%", 1.00)):
@@ -822,79 +1197,110 @@ def diagnose_losing_holding(
                 shares=shares,
                 avg_cost=avg_cost,
                 current_price=cur_px,
-                market=str(holding.get("market") or "cn"),
+                market=mkt,
                 add_amount=amt,
             )
             presets.append({"label": label, **sim})
         except ValueError:
             continue
 
-    # Quantified recovery strategies tailored to this exact holding
-    is_exchange = str(holding.get("market") or "cn") == "cn"
-    t_shares = (
-        float(max(100, int((shares * 0.4) // 100) * 100))
-        if is_exchange and shares >= 200
-        else round(shares * 0.4, 2)
-    )
-    swing_gain_per_t = round(t_shares * cur_px * 0.05, 2)
-    cost_drop_per_t = round(swing_gain_per_t / shares, 4) if shares > 0 else 0.0
-    t_count_needed = int(round((avg_cost - cur_px) / cost_drop_per_t)) if cost_drop_per_t > 0 else 0
+    if is_fund and lock_info is not None:
+        recovery_plans = _build_fund_recovery_plans(
+            shares=shares,
+            avg_cost=avg_cost,
+            cur_px=cur_px,
+            cost_amt=cost_amt,
+            loss_abs=loss_abs,
+            verdict=verdict,
+            lock_info=lock_info,
+        )
+    elif is_overseas:
+        recovery_plans = _build_overseas_recovery_plans(
+            market=mkt,
+            shares=shares,
+            avg_cost=avg_cost,
+            cur_px=cur_px,
+            loss_abs=loss_abs,
+            verdict=verdict,
+        )
+    else:
+        # Quantified recovery strategies tailored to CN A-share / exchange ETF
+        t_shares = (
+            float(max(100, int((shares * 0.4) // 100) * 100))
+            if is_exchange and shares >= 200
+            else round(shares * 0.4, 2)
+        )
+        swing_gain_per_t = round(t_shares * cur_px * 0.05, 2)
+        cost_drop_per_t = round(swing_gain_per_t / shares, 4) if shares > 0 else 0.0
+        t_count_needed = int(round((avg_cost - cur_px) / cost_drop_per_t)) if cost_drop_per_t > 0 else 0
 
-    rebound1_px = round(cur_px * 1.10, 3)
-    rebound2_px = round(cur_px * 1.20, 3)
-    trim_shares = (
-        float(max(100, int((shares * 0.25) // 100) * 100))
-        if is_exchange and shares >= 400
-        else round(shares * 0.25, 2)
-    )
-    reclaimed_cash = round(trim_shares * rebound1_px + trim_shares * rebound2_px, 2)
-    guard_px = round(cur_px * 0.85, 3)
+        rebound1_px = round(cur_px * 1.10, 3)
+        rebound2_px = round(cur_px * 1.20, 3)
+        trim_shares = (
+            float(max(100, int((shares * 0.25) // 100) * 100))
+            if is_exchange and shares >= 400
+            else round(shares * 0.25, 2)
+        )
+        reclaimed_cash = round(trim_shares * rebound1_px + trim_shares * rebound2_px, 2)
+        guard_px = round(cur_px * 0.85, 3)
 
-    recovery_plans: list[dict] = [
-        {
-            "key": "swing_t",
-            "title": "方案一：底仓波段做 T 降本（不追加总资金）",
-            "fit": "适合不想继续加钱、标的波动较大的情况",
-            "recommended": verdict in ("avoid_add", "deep_caution"),
-            "steps": (
-                f"保留底仓，仅用约 {t_shares:g} 份（约40%仓位）做 5% 价差高抛低吸；"
-                f"每成功做 1 次约降本 ¥{swing_gain_per_t:.0f}（每股降 {cost_drop_per_t:.3f}），"
-                f"做 5 次可把成本降至 {max(cur_px, avg_cost - cost_drop_per_t * 5):.3f}（完全靠做 T 约需 {t_count_needed} 次）。"
-            ),
-        },
-        {
-            "key": "rebound_switch",
-            "title": "方案二：反弹分批减仓 + 换仓稳健资产（止血换血）",
-            "fit": "适合深套或偏高位被套、不愿死磕单只个股的情况",
-            "recommended": verdict in ("avoid_add", "deep_caution"),
-            "steps": (
-                f"设两档反弹减仓：涨至 {rebound1_px}（+10%）减 {trim_shares:g} 份，涨至 {rebound2_px}（+20%）再减 {trim_shares:g} 份，"
-                f"预计回笼约 ¥{reclaimed_cash:.0f} 转入宽基/红利/黄金 ETF，用组合收益覆盖单标的亏损。"
-            ),
-        },
-        {
-            "key": "staged_avg",
-            "title": "方案三：严格条件左侧分批补仓（控仓摊薄）",
-            "fit": "仅适合基本面无硬伤且价格回落至低分位/超卖区时",
-            "recommended": verdict == "staged_add",
-            "steps": (
-                "前置条件：等近 5 年分位 < 30% 或 RSI < 30 企稳后再分 2–3 批介入（每再跌 5%–8% 补一笔），"
-                "单次补仓不超过原投入的 25%–50%，严禁高位一次性重仓梭哈。"
-            ),
-        },
-        {
-            "key": "new_guard",
-            "title": "方案四：重设新防线（防二次深跌）",
-            "fit": "原止损线已失效时必须建立新风控锚点",
-            "recommended": loss_abs >= 15.0,
-            "steps": (
-                f"以现价 {cur_px} 下方 -15%（约 {guard_px}）或近期关键支撑位设为新底线，"
-                "跌破则果断减半仓，避免从深套演变为永久性本金损失。"
-            ),
-        },
-    ]
+        recovery_plans = [
+            {
+                "key": "swing_t",
+                "title": "方案一：底仓波段做 T 降本（不追加总资金）",
+                "fit": "适合不想继续加钱、标的波动较大的情况",
+                "recommended": verdict in ("avoid_add", "deep_caution"),
+                "steps": (
+                    f"保留底仓，仅用约 {t_shares:g} 份（约40%仓位）做 5% 价差高抛低吸；"
+                    f"每成功做 1 次约降本 ¥{swing_gain_per_t:.0f}（每股降 {cost_drop_per_t:.3f}），"
+                    f"做 5 次可把成本降至 {max(cur_px, avg_cost - cost_drop_per_t * 5):.3f}（完全靠做 T 约需 {t_count_needed} 次）。"
+                ),
+            },
+            {
+                "key": "rebound_switch",
+                "title": "方案二：反弹分批减仓 + 换仓稳健资产（止血换血）",
+                "fit": "适合深套或偏高位被套、不愿死磕单只个股的情况",
+                "recommended": verdict in ("avoid_add", "deep_caution"),
+                "steps": (
+                    f"设两档反弹减仓：涨至 {rebound1_px}（+10%）减 {trim_shares:g} 份，涨至 {rebound2_px}（+20%）再减 {trim_shares:g} 份，"
+                    f"预计回笼约 ¥{reclaimed_cash:.0f} 转入宽基/红利/黄金 ETF，用组合收益覆盖单标的亏损。"
+                ),
+            },
+            {
+                "key": "staged_avg",
+                "title": "方案三：严格条件左侧分批补仓（控仓摊薄）",
+                "fit": "仅适合基本面无硬伤且价格回落至低分位/超卖区时",
+                "recommended": verdict == "staged_add",
+                "steps": (
+                    "前置条件：等近 5 年分位 < 30% 或 RSI < 30 企稳后再分 2–3 批介入（每再跌 5%–8% 补一笔），"
+                    "单次补仓不超过原投入的 25%–50%，严禁高位一次性重仓梭哈。"
+                ),
+            },
+            {
+                "key": "new_guard",
+                "title": "方案四：重设新防线（防二次深跌）",
+                "fit": "原止损线已失效时必须建立新风控锚点",
+                "recommended": loss_abs >= 15.0,
+                "steps": (
+                    f"以现价 {cur_px} 下方 -15%（约 {guard_px}）或近期关键支撑位设为新底线，"
+                    "跌破则果断减半仓，避免从深套演变为永久性本金损失。"
+                ),
+            },
+        ]
+
+    best_plan, ordered_plans = _select_best_recovery_plan(
+        strategy_profile=strategy_profile,
+        recovery_plans=recovery_plans,
+        loss_abs=loss_abs,
+        breakeven_pct=breakeven_pct,
+        is_high=is_high,
+        is_low=is_low,
+        lock_info=lock_info,
+    )
 
     return {
+        "strategy_profile": strategy_profile,
+        "profile_label": profile_label,
         "loss_pct": round(float(pnl_pct), 2),
         "loss_amount": holding.get("pnl_amount"),
         "breakeven_gain_pct": breakeven_pct,
@@ -905,5 +1311,6 @@ def diagnose_losing_holding(
         "suggestion": suggestion,
         "reasons": reasons,
         "presets": presets,
-        "recovery_plans": recovery_plans,
+        "best_plan": best_plan,
+        "recovery_plans": ordered_plans,
     }

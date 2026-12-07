@@ -425,3 +425,149 @@ def test_fund_conversion_atomic_fifo_and_api(tmp_path: Path):
         assert c2["from_holding"]["shares"] == 0.0
         assert c2["from_holding"]["enabled"] == 0
         assert c2["to_holding"]["shares"] == 5263.64
+
+
+def test_market_specific_recovery_strategies_and_fund_fee(tmp_path: Path):
+    # 1. Off-exchange mutual fund with partial 7-day lock -> fund profile & FIFO-aware plans
+    h_fund_partial = {
+        "market": "fund",
+        "shares": 4000.0,
+        "avg_cost": 1.25,
+        "cost_amount": 5000.0,
+        "last_price": 1.00,
+        "pnl_pct": -20.0,
+        "pnl_amount": -1000.0,
+        "fund_lots": {
+            "free_shares": 2500.0,
+            "locked_shares": 1500.0,
+            "next_unlock_date": "2026-12-12",
+            "next_unlock_days": 5,
+        },
+    }
+    d_fund = diagnose_losing_holding(h_fund_partial, percentile=20.0, snap={"rsi14": 30.0})
+    assert d_fund is not None
+    assert d_fund["strategy_profile"] == "fund"
+    assert "公募基金" in d_fund["profile_label"]
+    plan_keys = [p["key"] for p in d_fund["recovery_plans"]]
+    assert set(plan_keys) == {"fund_smart_dca", "fund_rebound_convert", "fund_wide_swing", "fund_guard_check"}
+    # Optimal plan for low-valuation fund loss is fund_smart_dca and is ordered first
+    assert d_fund["best_plan"]["key"] == "fund_smart_dca"
+    assert d_fund["best_plan"]["short_title"] == "低位阶梯定投"
+    assert d_fund["best_plan"]["why_best"]
+    assert d_fund["recovery_plans"][0]["key"] == "fund_smart_dca"
+    assert d_fund["recovery_plans"][0]["is_best"] is True
+    assert sum(1 for p in d_fund["recovery_plans"] if p["is_best"]) == 1
+    assert any("免罚可赎 2500 份" in r for r in d_fund["reasons"])
+    # Plan fund_rebound_convert mentions free shares & locked shares & fund conversion
+    p_conv = next(p for p in d_fund["recovery_plans"] if p["key"] == "fund_rebound_convert")
+    assert "2500" in p_conv["steps"]
+    assert "1500" in p_conv["steps"]
+    assert "基金转换" in p_conv["steps"]
+
+    # 2. Mutual fund with ALL shares < 7 days at high valuation -> optimal is fund_guard_check (do not redeem!)
+    h_fund_locked = {
+        **h_fund_partial,
+        "fund_lots": {
+            "free_shares": 0.0,
+            "locked_shares": 4000.0,
+            "next_unlock_date": "2026-12-12",
+            "next_unlock_days": 5,
+        },
+    }
+    d_locked = diagnose_losing_holding(h_fund_locked, percentile=75.0, snap={"rsi14": 65.0})
+    assert d_locked["strategy_profile"] == "fund"
+    assert d_locked["best_plan"]["key"] == "fund_guard_check"
+    assert "1.5%" in d_locked["best_plan"]["why_best"]
+    assert any("全部份额未满7天" in r for r in d_locked["reasons"])
+    p_locked_conv = next(p for p in d_locked["recovery_plans"] if p["key"] == "fund_rebound_convert")
+    p_locked_swing = next(p for p in d_locked["recovery_plans"] if p["key"] == "fund_wide_swing")
+    assert "1.5%" in p_locked_conv["steps"]
+    assert p_locked_swing["recommended"] is False
+
+    # 3. Overseas (US / HK) -> T+0 + no daily limit hard-stop profile
+    h_us = {
+        "market": "us",
+        "shares": 100.0,
+        "avg_cost": 100.0,
+        "cost_amount": 10000.0,
+        "last_price": 80.0,
+        "pnl_pct": -20.0,
+        "pnl_amount": -2000.0,
+    }
+    d_us = diagnose_losing_holding(h_us, percentile=50.0, snap={"rsi14": 45.0})
+    assert d_us["strategy_profile"] == "overseas"
+    assert set(p["key"] for p in d_us["recovery_plans"]) == {
+        "overseas_t0_swing",
+        "rebound_switch",
+        "staged_avg",
+        "overseas_hard_stop",
+    }
+    assert d_us["best_plan"]["key"] == "overseas_t0_swing"
+    p_us_stop = next(p for p in d_us["recovery_plans"] if p["key"] == "overseas_hard_stop")
+    assert p_us_stop["recommended"] is True
+
+    # Deep US loss >= 25% -> optimal is overseas_hard_stop
+    h_us_deep = {**h_us, "last_price": 70.0, "pnl_pct": -30.0, "pnl_amount": -3000.0}
+    d_us_deep = diagnose_losing_holding(h_us_deep, percentile=40.0, snap={"rsi14": 40.0})
+    assert d_us_deep["best_plan"]["key"] == "overseas_hard_stop"
+
+    # 4. Fund subscription fee simulation (forward & reverse)
+    sim_fee_fwd = simulate_averaging_down(
+        shares=4000.0,
+        avg_cost=1.25,
+        current_price=1.00,
+        market="fund",
+        add_amount=1000.0,
+        fee_rate_pct=0.15,
+    )
+    assert sim_fee_fwd["fee_rate_pct"] == 0.15
+    assert sim_fee_fwd["fee_amount"] == 1.5
+    assert sim_fee_fwd["add_shares"] == 998.5
+    assert sim_fee_fwd["new_avg_cost"] > 1.2
+
+    sim_fee_rev = simulate_averaging_down(
+        shares=4000.0,
+        avg_cost=1.25,
+        current_price=1.00,
+        market="fund",
+        target_loss_pct=10.0,
+        fee_rate_pct=0.15,
+    )
+    assert sim_fee_rev["mode"] == "reverse"
+    assert sim_fee_rev["fee_amount"] > 0
+    assert abs(sim_fee_rev["new_pnl_pct"] - (-10.0)) < 0.05
+
+    # 5. API end-to-end: fund holding simulate-add with fee_rate_pct
+    async def _fake_fund_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(symbol, market, "测试混合A", 1.00, -1.5, "CNY", percentile=22.0)
+
+    cfg = Config(data_dir=tmp_path / "data_fund", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fund_fetcher, worker=False)
+    with TestClient(app) as client:
+        old_day = (date.today() - timedelta(days=10)).isoformat()
+        created = client.post(
+            "/api/holdings",
+            json={
+                "symbol": "020603",
+                "market": "fund",
+                "name": "测试混合A",
+                "shares": 4000,
+                "avg_cost": 1.25,
+                "buy_date": old_day,
+            },
+        ).json()["holding"]
+        hid = created["id"]
+
+        st = client.get("/api/state").json()
+        ld = st["holdings"][0]["loss_diagnosis"]
+        assert ld["strategy_profile"] == "fund"
+        assert ld["recovery_plans"][0]["key"] == "fund_smart_dca"
+
+        r_sim = client.post(
+            f"/api/holdings/{hid}/simulate-add",
+            json={"add_amount": 1000, "fee_rate_pct": 0.15},
+        )
+        assert r_sim.status_code == 200
+        sim = r_sim.json()["simulation"]
+        assert sim["fee_amount"] == 1.5
+        assert sim["add_shares"] == 998.5

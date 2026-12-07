@@ -467,6 +467,7 @@ def create_app(
                 add_amount=body.get("add_amount"),
                 add_price=body.get("add_price"),
                 target_loss_pct=body.get("target_loss_pct"),
+                fee_rate_pct=body.get("fee_rate_pct"),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None

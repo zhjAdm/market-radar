@@ -2271,7 +2271,7 @@ function renderHoldings() {
     top.append(left, badge);
     card.appendChild(top);
 
-    // Band 2: Price + PnL amount + single concise position line (with breakeven % when losing)
+    // Band 2: Price + PnL amount + trend pill + single concise position line (with breakeven % when losing)
     const priceRow = document.createElement("div");
     priceRow.className = "price-row";
     const px = document.createElement("span");
@@ -2284,6 +2284,16 @@ function renderHoldings() {
         ? `${h.pnl_amount >= 0 ? "+" : ""}¥${Number(h.pnl_amount).toFixed(2)}`
         : "";
     priceRow.append(px, pnlEl);
+    const hInd = parseJSON(h.last_indicators);
+    if (hInd && hInd.trend) {
+      const trendPill = document.createElement("span");
+      const tCls = hInd.trend === "多头" ? "up" : hInd.trend === "空头" ? "down" : "";
+      trendPill.className = "rec-pill" + (tCls ? ` ${tCls}` : "");
+      trendPill.style.marginLeft = "auto";
+      trendPill.textContent = hInd.trend;
+      trendPill.title = "基于 MA20/MA60 判断中长期趋势：多头 / 空头 / 震荡";
+      priceRow.appendChild(trendPill);
+    }
     card.appendChild(priceRow);
 
     const posInfo = document.createElement("div");
@@ -2314,6 +2324,9 @@ function renderHoldings() {
     if (h.trailing_stop_pct != null) ruleParts.push(`移动止盈 ${h.trailing_stop_pct}%`);
     if (h.market === "fund" && h.fund_lots && h.fund_lots.any_free && h.fund_lots.locked_shares > 0) {
       ruleParts.push(`免罚可卖 ${h.fund_lots.free_shares} 份`);
+    }
+    if (h.loss_diagnosis && h.loss_diagnosis.best_plan && h.loss_diagnosis.best_plan.short_title) {
+      ruleParts.push(`最优回本：${h.loss_diagnosis.best_plan.short_title}`);
     }
     if (ruleParts.length) {
       const rl = document.createElement("div");
@@ -2608,11 +2621,17 @@ let lastHoldingSim = null;
 
 function openHoldingCalcModal(h) {
   lastHoldingSim = null;
-  $("hc-title").textContent = `${h.name || h.symbol} · 亏损诊断与补仓试算`;
+  const isFund = h.market === "fund";
+  $("hc-title").textContent = `${h.name || h.symbol} · ${isFund ? "基金亏损诊断与回本策略" : "亏损诊断与补仓试算"}`;
   $("hc-id").value = h.id;
+  $("hc-id").dataset.market = h.market || "cn";
   $("hc-mode").value = "forward";
   $("hc-amount-wrap").hidden = false;
   $("hc-target-wrap").hidden = true;
+  if ($("hc-amount-label")) $("hc-amount-label").textContent = isFund ? "计划申购金额（RMB）" : "计划补仓金额（RMB）";
+  if ($("hc-price-label")) $("hc-price-label").textContent = isFund ? "预估净值（默认最新净值）" : "预计补仓价（默认现价）";
+  if ($("hc-fee-wrap")) $("hc-fee-wrap").hidden = !isFund;
+  if ($("hc-fee-rate")) $("hc-fee-rate").value = isFund ? "0" : "";
   $("hc-amount").value = Math.max(500, Math.round((h.cost_amount || 2000) * 0.5));
   $("hc-target-loss").value = h.pnl_pct != null ? Math.max(1, (Math.abs(h.pnl_pct) / 2).toFixed(1)) : "5";
   $("hc-price").value = h.last_price ?? h.avg_cost ?? "";
@@ -2633,6 +2652,12 @@ function openHoldingCalcModal(h) {
     sug.textContent = ld.suggestion;
     const rs = document.createElement("div");
     rs.className = "rec-reasons";
+    if (ld.profile_label) {
+      const ptag = document.createElement("span");
+      ptag.className = "rec-reason";
+      ptag.textContent = `规则：${ld.profile_label}`;
+      rs.appendChild(ptag);
+    }
     for (const r of ld.reasons || []) {
       const tag = document.createElement("span");
       tag.className = "rec-reason";
@@ -2643,18 +2668,42 @@ function openHoldingCalcModal(h) {
 
     const presetsBox = $("hc-presets");
     presetsBox.replaceChildren();
-    if (ld.recovery_plans && ld.recovery_plans.length) {
+    if (ld.best_plan) {
+      const bh = document.createElement("div");
+      bh.className = "sub-head";
+      bh.textContent = "🏆 当前最优回本策略（首选执行）";
+      const bBox = document.createElement("div");
+      bBox.className = "rec-box good";
+      bBox.style.marginBottom = "10px";
+      const bt = document.createElement("div");
+      bt.className = "rec-score";
+      bt.textContent = `🏆 最优首选 · ${ld.best_plan.title}`;
+      const bw = document.createElement("div");
+      bw.className = "item-sub";
+      bw.textContent = `为什么选它：${ld.best_plan.why_best}`;
+      const bs = document.createElement("div");
+      bs.className = "rec-summary";
+      bs.textContent = ld.best_plan.steps;
+      bBox.append(bt, bw, bs);
+      presetsBox.append(bh, bBox);
+    }
+    const otherPlans = (ld.recovery_plans || []).filter((p) => !p.is_best);
+    if (otherPlans.length) {
       const rh = document.createElement("div");
       rh.className = "sub-head";
-      rh.textContent = "针对当前持仓的 4 套回本策略方案";
+      rh.textContent = isFund
+        ? "其他备选策略（公募基金规则）"
+        : (ld.strategy_profile === "overseas"
+          ? "其他备选策略（港美股 T+0 规则）"
+          : "其他备选策略");
       presetsBox.appendChild(rh);
-      for (const plan of ld.recovery_plans) {
+      for (const plan of otherPlans) {
         const pBox = document.createElement("div");
         pBox.className = "rec-box " + (plan.recommended ? "good" : "neutral");
         pBox.style.marginBottom = "8px";
         const pt = document.createElement("div");
         pt.className = "rec-score";
-        pt.textContent = (plan.recommended ? "⭐ 推荐 · " : "") + plan.title;
+        pt.textContent = (plan.recommended ? "⭐ 备选推荐 · " : "") + plan.title;
         const pf = document.createElement("div");
         pf.className = "item-sub";
         pf.textContent = plan.fit;
@@ -2701,6 +2750,9 @@ $("hc-form")?.addEventListener("submit", async (e) => {
   const hid = $("hc-id").value;
   const mode = $("hc-mode").value;
   const payload = { add_price: $("hc-price").value ? Number($("hc-price").value) : null };
+  if ($("hc-id").dataset.market === "fund" && $("hc-fee-rate") && $("hc-fee-rate").value !== "") {
+    payload.fee_rate_pct = Number($("hc-fee-rate").value);
+  }
   if (mode === "reverse") {
     payload.target_loss_pct = Number($("hc-target-loss").value);
   } else {
@@ -2718,8 +2770,11 @@ $("hc-form")?.addEventListener("submit", async (e) => {
     box.replaceChildren();
     const sum = document.createElement("div");
     sum.className = "bt-summary";
+    const feeSub = sim.fee_amount > 0
+      ? `${sim.add_shares} 份 @ ${sim.add_price}（含费 ¥${sim.fee_amount}）`
+      : `${sim.add_shares} 份 @ ${sim.add_price}`;
     sum.append(
-      statBox("需补仓金额 / 份额", `¥${sim.add_amount}`, `${sim.add_shares} 份 @ ${sim.add_price}`),
+      statBox("需补仓金额 / 份额", `¥${sim.add_amount}`, feeSub),
       statBox("摊薄后新成本", String(sim.new_avg_cost), `原 ${sim.old_avg_cost}（降幅 ${sim.cost_drop_pct}%）`),
       statBox("补仓后浮亏", `${sim.new_pnl_pct}%`, `原 ${sim.old_pnl_pct}%`),
       statBox("新回本需涨幅", `+${sim.new_breakeven_pct}%`, `原 +${sim.old_breakeven_pct}%`),
