@@ -9,7 +9,12 @@ import pytest
 from market_radar.app import create_app
 from market_radar.config import Config
 from market_radar.providers import Bar, Quote
-from market_radar.recommend import advise_holding_action, advise_watchlist_action
+from market_radar.recommend import (
+    advise_holding_action,
+    advise_watchlist_action,
+    diagnose_losing_holding,
+    simulate_averaging_down,
+)
 from market_radar.store import Store
 
 
@@ -233,3 +238,190 @@ def test_buy_sell_action_advisors_and_pushes(tmp_path: Path):
         kinds = {h["kind"] for h in st["history"]}
         assert "买入提示" in kinds
         assert "持仓补仓" in kinds
+
+
+def test_loss_diagnosis_and_averaging_down_simulator(tmp_path: Path):
+    # 1. -20% loss -> breakeven requires +25.0% gain
+    h_base = {
+        "market": "cn",
+        "shares": 1000.0,
+        "avg_cost": 5.0,
+        "cost_amount": 5000.0,
+        "last_price": 4.0,
+        "pnl_pct": -20.0,
+        "pnl_amount": -1000.0,
+    }
+    # High percentile -> avoid_add
+    d_high = diagnose_losing_holding(h_base, percentile=78.0, snap={"rsi14": 62.0})
+    assert d_high is not None
+    assert d_high["breakeven_gain_pct"] == 25.0
+    assert d_high["verdict"] == "avoid_add"
+    assert len(d_high["presets"]) == 3
+
+    # Low percentile -> staged_add
+    d_low = diagnose_losing_holding(h_base, percentile=18.0, snap={"rsi14": 28.0})
+    assert d_low["verdict"] == "staged_add"
+
+    # Deep loss >= 25% -> deep_caution
+    h_deep = {**h_base, "last_price": 3.5, "pnl_pct": -30.0, "pnl_amount": -1500.0}
+    d_deep = diagnose_losing_holding(h_deep, percentile=20.0, snap={"rsi14": 30.0})
+    assert d_deep["verdict"] == "deep_caution"
+    assert d_deep["severity"] == "重度深套"
+
+    # 2. Forward simulation: add 4000 RMB @ 4.00 (+1000 shares) -> new avg cost = 4.50, new breakeven = +12.5%
+    sim_fwd = simulate_averaging_down(
+        shares=1000, avg_cost=5.0, current_price=4.0, market="cn", add_amount=4000
+    )
+    assert sim_fwd["add_shares"] == 1000.0
+    assert sim_fwd["new_avg_cost"] == 4.5
+    assert sim_fwd["new_breakeven_pct"] == 12.5
+
+    # 3. Reverse simulation: narrow -20% loss down to -10% @ 4.00
+    sim_rev = simulate_averaging_down(
+        shares=1000, avg_cost=5.0, current_price=4.0, market="fund", target_loss_pct=10.0
+    )
+    assert sim_rev["mode"] == "reverse"
+    assert abs(sim_rev["new_pnl_pct"] - (-10.0)) < 0.05
+    assert sim_rev["add_amount"] > 0
+
+    # 4. API end-to-end: /api/holdings/{id}/simulate-add & loss_diagnosis in /api/state
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(symbol, market, "沪深300ETF", 4.0, -2.0, "CNY", percentile=15.0)
+
+    cfg = Config(data_dir=tmp_path / "data", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/holdings",
+            json={"symbol": "510300", "market": "cn", "name": "沪深300ETF", "shares": 1000, "avg_cost": 5.0},
+        ).json()["holding"]
+        hid = created["id"]
+
+        st = client.get("/api/state").json()
+        assert st["holdings"][0]["loss_diagnosis"]["breakeven_gain_pct"] == 25.0
+
+        r_sim = client.post(f"/api/holdings/{hid}/simulate-add", json={"add_amount": 4000})
+        assert r_sim.status_code == 200
+        assert r_sim.json()["simulation"]["new_avg_cost"] == 4.5
+
+        r_rev = client.post(f"/api/holdings/{hid}/simulate-add", json={"target_loss_pct": 10.0})
+        assert r_rev.status_code == 200
+        assert r_rev.json()["simulation"]["new_pnl_pct"] > -10.5
+
+
+def test_fund_multi_buy_fifo_7day_lots_and_advice(tmp_path: Path):
+    store = Store(tmp_path / "fund_lots.db")
+    try:
+        d_old = (date.today() - timedelta(days=12)).isoformat()
+        d_new = (date.today() - timedelta(days=2)).isoformat()
+
+        # Batch 1: 5000 shares bought 12 days ago (free of 1.5% penalty!)
+        h = store.create_holding(
+            {
+                "symbol": "020603",
+                "market": "fund",
+                "name": "测试混合A",
+                "shares": 5000,
+                "avg_cost": 1.00,
+                "buy_date": d_old,
+                "take_profit_pct": 15,
+            }
+        )
+        # Batch 2: add 3000 shares bought 2 days ago (still locked for 5 more days!)
+        h2 = store.trade_holding(h["id"], side="buy", shares=3000, price=1.10, txn_date=d_new, note="加仓")
+        fl = h2["fund_lots"]
+        assert fl["free_shares"] == 5000.0
+        assert fl["locked_shares"] == 3000.0
+        assert fl["any_free"] is True
+        assert fl["all_free"] is False
+        assert fl["next_unlock_days"] == 5
+        assert len(fl["lots"]) == 2
+
+        # When take-profit hits (+18%), advisor recommends selling ONLY the 5000 penalty-free shares first!
+        store.update_holding_quote(h["id"], price=1.23, change_pct=1.5, name="测试混合A", currency="CNY")
+        h3 = store.get_holding(h["id"])
+        adv = advise_holding_action(h3)
+        assert adv["action"] == "sell"
+        assert "5000.00" in adv["label"]
+        assert "3000.00" in adv["reason"]
+
+        # Partial redeem 2000 shares consumes from oldest FIFO lot -> 3000 free left, 3000 locked left
+        h4 = store.trade_holding(h["id"], side="sell", shares=2000, price=1.23, note="止盈部分")
+        assert h4["fund_lots"]["free_shares"] == 3000.0
+        assert h4["fund_lots"]["locked_shares"] == 3000.0
+
+        # Redeem remaining 3000 free shares -> 0 free left, 3000 locked left (all locked now!)
+        h5 = store.trade_holding(h["id"], side="sell", shares=3000, price=1.23, note="卖完免罚份额")
+        assert h5["fund_lots"]["free_shares"] == 0.0
+        assert h5["fund_lots"]["locked_shares"] == 3000.0
+        adv_after = advise_holding_action(h5)
+        assert adv_after["action"] == "hold"
+        assert "7天" in adv_after["label"]
+    finally:
+        store.close()
+
+
+def test_fund_conversion_atomic_fifo_and_api(tmp_path: Path):
+    cfg = Config(data_dir=tmp_path / "data", admin_password="", session_secret="test-secret")
+
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(symbol, market, f"基金{symbol}", 1.20, 0.5, "CNY")
+
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        old_day = (date.today() - timedelta(days=10)).isoformat()
+        created = client.post(
+            "/api/holdings",
+            json={
+                "symbol": "020603",
+                "market": "fund",
+                "name": "源基金A",
+                "shares": 5000,
+                "avg_cost": 1.00,
+                "buy_date": old_day,
+            },
+        ).json()["holding"]
+        hid = created["id"]
+
+        # 1. Partial conversion: 3000 shares @ 1.20 (gross 3600, fee 10 -> net 3590) -> 004672 @ 1.10 = 3263.64 shares
+        r1 = client.post(
+            f"/api/holdings/{hid}/convert",
+            json={
+                "to_symbol": "004672",
+                "to_name": "短债基金B",
+                "convert_shares": 3000,
+                "from_nav": 1.20,
+                "to_nav": 1.10,
+                "fee": 10.0,
+                "note": "部分避险切短债",
+            },
+        )
+        assert r1.status_code == 200
+        c1 = r1.json()["conversion"]
+        assert c1["gross_amount"] == 3600.0
+        assert c1["net_amount"] == 3590.0
+        assert c1["to_shares"] == 3263.64
+        assert c1["penalty_shares"] == 0.0
+        assert c1["from_holding"]["shares"] == 2000.0
+        assert c1["to_holding"]["symbol"] == "004672"
+        assert c1["to_holding"]["shares"] == 3263.64
+        # Target fund starts a fresh 7-day FIFO clock today!
+        assert c1["to_holding"]["fund_lots"]["free_shares"] == 0.0
+        assert c1["to_holding"]["fund_lots"]["locked_shares"] == 3263.64
+
+        # 2. Full remaining conversion (2000 shares) into same target 004672 -> merges & closes source
+        r2 = client.post(
+            f"/api/holdings/{hid}/convert",
+            json={
+                "to_symbol": "004672",
+                "convert_shares": 2000,
+                "from_nav": 1.20,
+                "to_nav": 1.20,
+                "fee": 0,
+            },
+        )
+        assert r2.status_code == 200
+        c2 = r2.json()["conversion"]
+        assert c2["from_holding"]["shares"] == 0.0
+        assert c2["from_holding"]["enabled"] == 0
+        assert c2["to_holding"]["shares"] == 5263.64

@@ -2246,26 +2246,32 @@ function renderHoldings() {
 
   for (const h of active) {
     const card = document.createElement("article");
-    card.className = h.enabled ? "item-card" : "item-card disabled";
+    card.className = h.enabled ? "item-card holding-card" : "item-card holding-card disabled";
 
+    // Band 1: Title + concise sub-meta + unified CN red-up/green-down PnL pill
     const top = document.createElement("div");
     top.className = "item-top";
     const left = document.createElement("div");
+    left.style.minWidth = "0";
     const title = document.createElement("div");
     title.className = "item-title";
     title.textContent = h.name || h.symbol;
+    title.title = h.name || h.symbol;
     const sub = document.createElement("div");
     sub.className = "item-sub";
-    const daysTxt = h.holding_days != null ? ` · 已持有 ${h.holding_days} 天` : "";
-    sub.textContent = `${h.symbol} · ${state.markets[h.market] || h.market}${daysTxt}`;
+    const mShort = (state.markets[h.market] || h.market).split(" ")[0];
+    const daysTxt = h.holding_days != null ? ` · 持有${h.holding_days}天` : "";
+    sub.textContent = `${h.symbol} · ${mShort}${daysTxt}`;
     left.append(title, sub);
 
     const badge = document.createElement("span");
-    badge.className = "rec-pill " + (h.pnl_pct > 0 ? "good" : h.pnl_pct < 0 ? "warn" : "");
-    badge.textContent = h.pnl_pct != null ? `浮盈 ${fmtPct(h.pnl_pct)}` : "待刷新";
+    const pnlCls = h.pnl_pct > 0 ? "up" : h.pnl_pct < 0 ? "down" : "";
+    badge.className = "rec-pill" + (pnlCls ? ` ${pnlCls}` : "");
+    badge.textContent = h.pnl_pct != null ? fmtPct(h.pnl_pct) : "待刷新";
     top.append(left, badge);
     card.appendChild(top);
 
+    // Band 2: Price + PnL amount + single concise position line (with breakeven % when losing)
     const priceRow = document.createElement("div");
     priceRow.className = "price-row";
     const px = document.createElement("span");
@@ -2281,44 +2287,40 @@ function renderHoldings() {
     card.appendChild(priceRow);
 
     const posInfo = document.createElement("div");
-    posInfo.className = "item-sub";
-    const mvTxt = h.market_value != null ? `市值 ¥${Number(h.market_value).toFixed(2)}` : `成本总额 ¥${Number(h.cost_amount || 0).toFixed(2)}`;
-    posInfo.textContent = `成本 ${h.avg_cost} × ${h.shares} 份 · ${mvTxt}`;
+    posInfo.className = "holding-meta-line";
+    const mvTxt = h.market_value != null ? `市值 ¥${Number(h.market_value).toFixed(0)}` : `成本 ¥${Number(h.cost_amount || 0).toFixed(0)}`;
+    const beTxt = h.loss_diagnosis ? ` · 回本需 +${h.loss_diagnosis.breakeven_gain_pct}%` : "";
+    posInfo.textContent = `成本 ${h.avg_cost} × ${h.shares} 份 · ${mvTxt}${beTxt}`;
     card.appendChild(posInfo);
 
+    // Band 3: Single unified action banner (no duplicated text)
     if (h.action_advice && h.action_advice.label) {
-      const advBox = renderRecBox(null, h.action_advice);
-      if (advBox) card.appendChild(advBox);
+      const advBox = document.createElement("div");
+      advBox.className = `rec-box ${h.action_advice.tone || "neutral"}`;
+      const aHead = document.createElement("div");
+      aHead.className = "rec-score";
+      aHead.textContent = h.action_advice.label;
+      const aSub = document.createElement("div");
+      aSub.className = "rec-summary";
+      aSub.textContent = h.action_advice.reason;
+      advBox.append(aHead, aSub);
+      card.appendChild(advBox);
     }
 
-    const tags = document.createElement("div");
-    tags.className = "rules";
-    if (h.take_profit_pct != null) {
-      const t = document.createElement("span");
-      t.className = "rule-tag";
-      t.textContent = `止盈 +${h.take_profit_pct}%`;
-      tags.appendChild(t);
+    // Compact single-line risk rules summary (replaces noisy multi-row gray pills)
+    const ruleParts = [];
+    if (h.take_profit_pct != null) ruleParts.push(`止盈 +${h.take_profit_pct}%`);
+    if (h.stop_loss_pct != null) ruleParts.push(`止损 -${Math.abs(h.stop_loss_pct)}%`);
+    if (h.trailing_stop_pct != null) ruleParts.push(`移动止盈 ${h.trailing_stop_pct}%`);
+    if (h.market === "fund" && h.fund_lots && h.fund_lots.any_free && h.fund_lots.locked_shares > 0) {
+      ruleParts.push(`免罚可卖 ${h.fund_lots.free_shares} 份`);
     }
-    if (h.stop_loss_pct != null) {
-      const t = document.createElement("span");
-      t.className = "rule-tag";
-      t.textContent = `止损 -${Math.abs(h.stop_loss_pct)}%`;
-      tags.appendChild(t);
+    if (ruleParts.length) {
+      const rl = document.createElement("div");
+      rl.className = "holding-rules-line";
+      rl.textContent = ruleParts.join(" · ");
+      card.appendChild(rl);
     }
-    if (h.trailing_stop_pct != null) {
-      const t = document.createElement("span");
-      t.className = "rule-tag";
-      const ddTxt = h.drawdown_from_peak_pct != null ? `（已回撤 ${h.drawdown_from_peak_pct}%）` : "";
-      t.textContent = `移动止盈 ${h.trailing_stop_pct}%${ddTxt}`;
-      tags.appendChild(t);
-    }
-    if (h.market === "fund" && h.holding_days != null) {
-      const t = document.createElement("span");
-      t.className = "rule-tag";
-      t.textContent = h.fund_7d_free ? "已满7天(免1.5%赎回费)" : `距免惩罚费还差 ${Math.max(1, 7 - h.holding_days)} 天`;
-      tags.appendChild(t);
-    }
-    if (tags.children.length) card.appendChild(tags);
 
     if (h.last_error) {
       const err = document.createElement("div");
@@ -2327,31 +2329,66 @@ function renderHoldings() {
       card.appendChild(err);
     }
 
+    // Band 4: Clean, bottom-aligned single-row action bar
     const foot = document.createElement("div");
-    foot.className = "item-foot";
-    const ts = document.createElement("span");
-    ts.className = "item-sub";
-    ts.textContent = h.notes || (h.buy_date ? `买入日 ${h.buy_date}` : "");
+    foot.className = "holding-foot";
 
     const tradeBtn = document.createElement("button");
     tradeBtn.type = "button";
     tradeBtn.className = "btn sm primary";
-    tradeBtn.textContent = "加仓/减仓";
+    tradeBtn.textContent = "加减仓";
     tradeBtn.addEventListener("click", () => openHoldingTradeModal(h));
+    foot.appendChild(tradeBtn);
+
+    if (h.loss_diagnosis) {
+      const calcBtn = document.createElement("button");
+      calcBtn.type = "button";
+      calcBtn.className = "btn sm";
+      calcBtn.textContent = "回本策略";
+      calcBtn.addEventListener("click", () => openHoldingCalcModal(h));
+      foot.appendChild(calcBtn);
+    }
+
+    if (h.market === "fund") {
+      const convBtn = document.createElement("button");
+      convBtn.type = "button";
+      convBtn.className = "btn sm";
+      convBtn.textContent = "转换";
+      convBtn.addEventListener("click", () => openHoldingConvertModal(h));
+      foot.appendChild(convBtn);
+    }
 
     const editBtn = document.createElement("button");
     editBtn.type = "button";
-    editBtn.className = "btn sm";
-    editBtn.textContent = "编辑监控";
+    editBtn.className = "btn sm ghost";
+    editBtn.style.marginLeft = "auto";
+    editBtn.textContent = "设置";
     editBtn.addEventListener("click", () => openHoldingModal(h, false));
+    foot.appendChild(editBtn);
 
-    const btns = document.createElement("div");
-    btns.className = "item-actions";
-    btns.append(tradeBtn, editBtn);
-    foot.append(ts, btns);
     card.appendChild(foot);
     list.appendChild(card);
   }
+}
+
+function syncHoldingFormByMarket() {
+  const m = $("h-market").value;
+  const isFund = m === "fund";
+  $("h-kind-stock")?.classList.toggle("active", !isFund);
+  $("h-kind-fund")?.classList.toggle("active", isFund);
+  $("h-symbol-label").textContent = isFund ? "基金代码（6位数字）" : "股票 / ETF 代码";
+  $("h-symbol").placeholder = isFund ? "如 020603 / 110011" : "如 601939 / 510300 / QQQ";
+  $("h-name").placeholder = isFund ? "如 易方达优质精选（可留空自动补全）" : "如 建设银行 / 沪深300ETF（可留空）";
+  $("h-date-label").textContent = isFund ? "确认日期（必填，按FIFO算7天免惩罚费）" : "买入日期（可选）";
+  $("h-buy-date").required = isFund;
+  $("h-cost-label").textContent = isFund ? "确认净值 / 持仓成本净值" : "买入成本价（元/股）";
+  $("h-cost").placeholder = isFund ? "如 1.1303" : "如 12.05";
+  $("h-shares-label").textContent = isFund ? "持有份额（份）" : "持有股数 / 份数";
+  $("h-shares").placeholder = isFund ? "如 8426.34" : "如 1000（A股/ETF为100整数倍）";
+  $("h-amount-label").textContent = isFund ? "买入金额（填金额自动算份额）" : "投入总金额（自动计算/可反算）";
+  $("h-kind-hint").textContent = isFund
+    ? "场外公募：支持填「确认净值 + 买入金额」自动算份额；后续每次加仓会按各自确认日期独立计算 FIFO 7 天免惩罚费。"
+    : "股票 / ETF：按股数或份数核算成本与盈亏，默认开启目标止盈、止损线与移动止盈回撤监控。";
 }
 
 function openHoldingModal(h = {}, isNew = true) {
@@ -2363,6 +2400,9 @@ function openHoldingModal(h = {}, isNew = true) {
   $("h-buy-date").value = h.buy_date || new Date().toISOString().slice(0, 10);
   $("h-cost").value = h.avg_cost ?? "";
   $("h-shares").value = h.shares ?? "";
+  const c = Number(h.avg_cost || 0);
+  const sh = Number(h.shares || 0);
+  $("h-amount").value = c > 0 && sh > 0 ? (c * sh).toFixed(2) : "";
   $("h-tp").value = h.take_profit_pct ?? (isNew ? "15" : "");
   $("h-sl").value = h.stop_loss_pct ?? (isNew ? "8" : "");
   $("h-ts").value = h.trailing_stop_pct ?? (isNew ? "5" : "");
@@ -2370,19 +2410,47 @@ function openHoldingModal(h = {}, isNew = true) {
   $("h-notes").value = h.notes || "";
   $("h-enabled").checked = h.enabled !== 0 && h.enabled !== false;
   $("btn-delete-holding").hidden = isNew;
+  syncHoldingFormByMarket();
   $("holding-modal").showModal();
 }
 
 async function openHoldingTradeModal(h) {
-  $("ht-title").textContent = `${h.name || h.symbol} · 加仓 / 减仓`;
+  const isFund = h.market === "fund";
+  $("ht-title").textContent = `${h.name || h.symbol} · ${isFund ? "申购加仓 / 赎回减仓" : "加仓 / 减仓"}`;
   $("ht-id").value = h.id;
+  $("ht-id").dataset.market = h.market || "cn";
   $("ht-side").value = "buy";
   $("ht-date").value = new Date().toISOString().slice(0, 10);
+  $("ht-date-label").textContent = isFund ? "确认日期（独立起算 FIFO 7 天）" : "交易日期";
+  $("ht-price-label").textContent = isFund ? "确认净值" : "成交价（元/股）";
+  $("ht-shares-label").textContent = isFund ? "变动份额（份）" : "变动股数 / 份数";
+  $("ht-amount-label").textContent = isFund ? "申购/赎回金额（可反算份额）" : "变动金额（可反算股数）";
   $("ht-price").value = h.last_price ?? h.avg_cost ?? "";
   $("ht-shares").value = "";
+  $("ht-amount").value = "";
   $("ht-note").value = "";
   const txnsBox = $("ht-txns-list");
   txnsBox.replaceChildren();
+  const lotsBox = $("ht-lots-list");
+  if (lotsBox) {
+    lotsBox.replaceChildren();
+    if (h.market === "fund" && h.fund_lots && h.fund_lots.lots && h.fund_lots.lots.length) {
+      $("ht-lots-wrap").hidden = false;
+      lotsBox.appendChild(
+        makeTable(
+          ["买入日期", "剩余份额", "已持有", "7天免惩罚费状态"],
+          h.fund_lots.lots.map((l) => [
+            l.buy_date,
+            l.shares,
+            `${l.days_held} 天`,
+            l.free ? "✅ 已满7天(免1.5%费)" : `⏳ ${l.unlock_date} 解锁(差${l.days_left}天)`,
+          ]),
+        ),
+      );
+    } else if ($("ht-lots-wrap")) {
+      $("ht-lots-wrap").hidden = true;
+    }
+  }
   $("holding-trade-modal").showModal();
   try {
     const res = await api(`/api/holdings/${h.id}/txns`);
@@ -2411,6 +2479,45 @@ async function openHoldingTradeModal(h) {
 $("btn-new-holding")?.addEventListener("click", () => openHoldingModal({}, true));
 $("btn-close-holding")?.addEventListener("click", () => $("holding-modal").close());
 $("btn-close-ht")?.addEventListener("click", () => $("holding-trade-modal").close());
+
+$("h-kind-stock")?.addEventListener("click", () => {
+  if ($("h-market").value === "fund") $("h-market").value = "cn";
+  syncHoldingFormByMarket();
+});
+$("h-kind-fund")?.addEventListener("click", () => {
+  $("h-market").value = "fund";
+  syncHoldingFormByMarket();
+});
+$("h-market")?.addEventListener("change", syncHoldingFormByMarket);
+
+function _syncAmountToShares(costId, sharesId, amountId, isFund) {
+  const px = Number($(costId).value);
+  const amt = Number($(amountId).value);
+  if (px > 0 && amt > 0) {
+    $(sharesId).value = isFund ? (amt / px).toFixed(2) : String(Math.floor(amt / px));
+  }
+}
+function _syncSharesToAmount(costId, sharesId, amountId) {
+  const px = Number($(costId).value);
+  const sh = Number($(sharesId).value);
+  if (px > 0 && sh > 0) {
+    $(amountId).value = (px * sh).toFixed(2);
+  }
+}
+
+$("h-amount")?.addEventListener("input", () => _syncAmountToShares("h-cost", "h-shares", "h-amount", $("h-market").value === "fund"));
+$("h-shares")?.addEventListener("input", () => _syncSharesToAmount("h-cost", "h-shares", "h-amount"));
+$("h-cost")?.addEventListener("input", () => {
+  if ($("h-shares").value) _syncSharesToAmount("h-cost", "h-shares", "h-amount");
+  else if ($("h-amount").value) _syncAmountToShares("h-cost", "h-shares", "h-amount", $("h-market").value === "fund");
+});
+
+$("ht-amount")?.addEventListener("input", () => _syncAmountToShares("ht-price", "ht-shares", "ht-amount", $("ht-id").dataset.market === "fund"));
+$("ht-shares")?.addEventListener("input", () => _syncSharesToAmount("ht-price", "ht-shares", "ht-amount"));
+$("ht-price")?.addEventListener("input", () => {
+  if ($("ht-shares").value) _syncSharesToAmount("ht-price", "ht-shares", "ht-amount");
+  else if ($("ht-amount").value) _syncAmountToShares("ht-price", "ht-shares", "ht-amount", $("ht-id").dataset.market === "fund");
+});
 
 $("btn-refresh-holdings")?.addEventListener("click", async () => {
   const btn = $("btn-refresh-holdings");
@@ -2491,6 +2598,256 @@ $("holding-trade-form")?.addEventListener("submit", async (e) => {
     });
     $("holding-trade-modal").close();
     toast("加减仓记录已保存");
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+let lastHoldingSim = null;
+
+function openHoldingCalcModal(h) {
+  lastHoldingSim = null;
+  $("hc-title").textContent = `${h.name || h.symbol} · 亏损诊断与补仓试算`;
+  $("hc-id").value = h.id;
+  $("hc-mode").value = "forward";
+  $("hc-amount-wrap").hidden = false;
+  $("hc-target-wrap").hidden = true;
+  $("hc-amount").value = Math.max(500, Math.round((h.cost_amount || 2000) * 0.5));
+  $("hc-target-loss").value = h.pnl_pct != null ? Math.max(1, (Math.abs(h.pnl_pct) / 2).toFixed(1)) : "5";
+  $("hc-price").value = h.last_price ?? h.avg_cost ?? "";
+  $("hc-result").hidden = true;
+  $("hc-result").replaceChildren();
+  $("btn-hc-apply").hidden = true;
+
+  const diagEl = $("hc-diagnosis");
+  const ld = h.loss_diagnosis;
+  if (ld) {
+    diagEl.className = `rec-box ${ld.tone || "neutral"}`;
+    diagEl.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "rec-score";
+    head.textContent = `${ld.verdict_label}（${ld.severity} · 回本需涨 +${ld.breakeven_gain_pct}%）`;
+    const sug = document.createElement("div");
+    sug.className = "rec-summary";
+    sug.textContent = ld.suggestion;
+    const rs = document.createElement("div");
+    rs.className = "rec-reasons";
+    for (const r of ld.reasons || []) {
+      const tag = document.createElement("span");
+      tag.className = "rec-reason";
+      tag.textContent = r;
+      rs.appendChild(tag);
+    }
+    diagEl.append(head, sug, rs);
+
+    const presetsBox = $("hc-presets");
+    presetsBox.replaceChildren();
+    if (ld.recovery_plans && ld.recovery_plans.length) {
+      const rh = document.createElement("div");
+      rh.className = "sub-head";
+      rh.textContent = "针对当前持仓的 4 套回本策略方案";
+      presetsBox.appendChild(rh);
+      for (const plan of ld.recovery_plans) {
+        const pBox = document.createElement("div");
+        pBox.className = "rec-box " + (plan.recommended ? "good" : "neutral");
+        pBox.style.marginBottom = "8px";
+        const pt = document.createElement("div");
+        pt.className = "rec-score";
+        pt.textContent = (plan.recommended ? "⭐ 推荐 · " : "") + plan.title;
+        const pf = document.createElement("div");
+        pf.className = "item-sub";
+        pf.textContent = plan.fit;
+        const ps = document.createElement("div");
+        ps.className = "rec-summary";
+        ps.textContent = plan.steps;
+        pBox.append(pt, pf, ps);
+        presetsBox.appendChild(pBox);
+      }
+    }
+    if (ld.presets && ld.presets.length) {
+      const ph = document.createElement("div");
+      ph.className = "sub-head";
+      ph.textContent = "按现价补仓 3 档参考方案";
+      presetsBox.append(
+        ph,
+        makeTable(
+          ["方案", "补仓金额", "新增份额", "新成本价", "新浮亏", "新回本需涨"],
+          ld.presets.map((p) => [
+            p.label,
+            `¥${p.add_amount}`,
+            p.add_shares,
+            `${p.old_avg_cost} → ${p.new_avg_cost}`,
+            `${p.new_pnl_pct}%`,
+            `+${p.new_breakeven_pct}%`,
+          ]),
+        ),
+      );
+    }
+  }
+  $("holding-calc-modal").showModal();
+}
+
+$("btn-close-hc")?.addEventListener("click", () => $("holding-calc-modal").close());
+
+$("hc-mode")?.addEventListener("change", (e) => {
+  const isRev = e.target.value === "reverse";
+  $("hc-amount-wrap").hidden = isRev;
+  $("hc-target-wrap").hidden = !isRev;
+});
+
+$("hc-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const hid = $("hc-id").value;
+  const mode = $("hc-mode").value;
+  const payload = { add_price: $("hc-price").value ? Number($("hc-price").value) : null };
+  if (mode === "reverse") {
+    payload.target_loss_pct = Number($("hc-target-loss").value);
+  } else {
+    payload.add_amount = Number($("hc-amount").value);
+  }
+  try {
+    const res = await api(`/api/holdings/${hid}/simulate-add`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const sim = res.simulation;
+    lastHoldingSim = { holding_id: hid, sim };
+    const box = $("hc-result");
+    box.hidden = false;
+    box.replaceChildren();
+    const sum = document.createElement("div");
+    sum.className = "bt-summary";
+    sum.append(
+      statBox("需补仓金额 / 份额", `¥${sim.add_amount}`, `${sim.add_shares} 份 @ ${sim.add_price}`),
+      statBox("摊薄后新成本", String(sim.new_avg_cost), `原 ${sim.old_avg_cost}（降幅 ${sim.cost_drop_pct}%）`),
+      statBox("补仓后浮亏", `${sim.new_pnl_pct}%`, `原 ${sim.old_pnl_pct}%`),
+      statBox("新回本需涨幅", `+${sim.new_breakeven_pct}%`, `原 +${sim.old_breakeven_pct}%`),
+    );
+    box.appendChild(sum);
+    if (sim.warnings && sim.warnings.length) {
+      const w = document.createElement("div");
+      w.className = "rec-box warn";
+      w.style.marginTop = "8px";
+      w.textContent = `风控提示：${sim.warnings.join("；")}`;
+      box.appendChild(w);
+    }
+    $("btn-hc-apply").hidden = false;
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("btn-hc-apply")?.addEventListener("click", async () => {
+  if (!lastHoldingSim) return;
+  const { holding_id, sim } = lastHoldingSim;
+  try {
+    await api(`/api/holdings/${holding_id}/trade`, {
+      method: "POST",
+      body: JSON.stringify({
+        side: "buy",
+        shares: sim.add_shares,
+        price: sim.add_price,
+        note: `补仓试算执行（摊薄成本至 ${sim.new_avg_cost}）`,
+      }),
+    });
+    $("holding-calc-modal").close();
+    toast("已按试算方案记录加仓");
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+let convertSourceHolding = null;
+
+function _updateConvertPreview() {
+  const sh = Number($("hconv-shares").value || 0);
+  const fNav = Number($("hconv-from-nav").value || 0);
+  const tNav = Number($("hconv-to-nav").value || 0);
+  const fee = Math.max(0, Number($("hconv-fee").value || 0));
+  const preview = $("hconv-preview");
+  if (sh > 0 && fNav > 0) {
+    const gross = sh * fNav;
+    const net = Math.max(0, gross - fee);
+    if (tNav > 0 && document.activeElement !== $("hconv-to-shares")) {
+      $("hconv-to-shares").value = (net / tNav).toFixed(2);
+    }
+    const freeSh = Number(convertSourceHolding?.fund_lots?.free_shares ?? 0);
+    const penSh = Math.max(0, sh - freeSh);
+    const penWarn = penSh > 0.005 ? ` · ⚠️ 其中 ${penSh.toFixed(2)} 份未满7天（可能产生1.5%惩罚费）` : " · ✅ 全部在免惩罚费份额内";
+    preview.textContent = `转出总额 ¥${gross.toFixed(2)} - 费用 ¥${fee.toFixed(2)} = 净转入 ¥${net.toFixed(2)}${penWarn}`;
+  } else {
+    preview.textContent = "";
+  }
+}
+
+function openHoldingConvertModal(h) {
+  convertSourceHolding = h;
+  $("hconv-title").textContent = `${h.name || h.symbol}（${h.symbol}）· 基金转换`;
+  $("hconv-id").value = h.id;
+  const fl = h.fund_lots || {};
+  const freeSh = Number(fl.free_shares || 0);
+  const lockedSh = Number(fl.locked_shares || 0);
+  const info = $("hconv-info");
+  info.className = "rec-box " + (freeSh > 0 ? "good" : "warn");
+  info.textContent = freeSh > 0
+    ? `当前共持有 ${h.shares} 份：其中 ${freeSh} 份已满 7 天免惩罚费，${lockedSh} 份未满 7 天。转换将按 FIFO 优先转出最早买入批次，转入新基金后重新起算 7 天。`
+    : `当前持有 ${h.shares} 份均未满 7 天（下批解锁日 ${fl.next_unlock_date || "—"}），现在转出将产生 1.5% 短期赎回惩罚费。`;
+
+  $("btn-hconv-free").hidden = freeSh <= 0;
+  $("hconv-shares").value = freeSh > 0 ? String(freeSh) : String(h.shares);
+  $("hconv-from-nav").value = h.last_price ?? h.avg_cost ?? "";
+  $("hconv-date").value = new Date().toISOString().slice(0, 10);
+  $("hconv-to-symbol").value = "";
+  $("hconv-to-name").value = "";
+  $("hconv-to-nav").value = "";
+  $("hconv-fee").value = "0";
+  $("hconv-to-shares").value = "";
+  $("hconv-note").value = "";
+  _updateConvertPreview();
+  $("holding-convert-modal").showModal();
+}
+
+$("btn-close-hconv")?.addEventListener("click", () => $("holding-convert-modal").close());
+$("btn-hconv-free")?.addEventListener("click", () => {
+  const freeSh = Number(convertSourceHolding?.fund_lots?.free_shares || 0);
+  if (freeSh > 0) {
+    $("hconv-shares").value = String(freeSh);
+    _updateConvertPreview();
+  }
+});
+$("btn-hconv-all")?.addEventListener("click", () => {
+  if (convertSourceHolding) {
+    $("hconv-shares").value = String(convertSourceHolding.shares);
+    _updateConvertPreview();
+  }
+});
+for (const id of ["hconv-shares", "hconv-from-nav", "hconv-to-nav", "hconv-fee"]) {
+  $(id)?.addEventListener("input", _updateConvertPreview);
+}
+
+$("holding-convert-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const hid = $("hconv-id").value;
+  try {
+    const res = await api(`/api/holdings/${hid}/convert`, {
+      method: "POST",
+      body: JSON.stringify({
+        to_symbol: $("hconv-to-symbol").value.trim(),
+        to_name: $("hconv-to-name").value.trim(),
+        convert_shares: Number($("hconv-shares").value),
+        from_nav: Number($("hconv-from-nav").value),
+        to_nav: Number($("hconv-to-nav").value),
+        to_shares: $("hconv-to-shares").value ? Number($("hconv-to-shares").value) : null,
+        fee: Number($("hconv-fee").value || 0),
+        txn_date: $("hconv-date").value,
+        note: $("hconv-note").value.trim(),
+      }),
+    });
+    const c = res.conversion;
+    $("holding-convert-modal").close();
+    toast(`基金转换完成：转出 ${c.convert_shares} 份 → 转入 ${c.to_shares} 份 (${c.to_holding.symbol})`);
     await loadState();
   } catch (err) {
     toast(err.message, true);

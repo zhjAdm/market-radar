@@ -505,7 +505,21 @@ def advise_holding_action(
     rsi = snap.get("rsi14")
     is_fund = holding.get("market") == "fund"
     holding_days = holding.get("holding_days")
-    fund_locked_7d = bool(is_fund and holding_days is not None and holding_days < 7)
+    fund_lots = holding.get("fund_lots")
+    if is_fund and isinstance(fund_lots, dict):
+        free_sh = float(fund_lots.get("free_shares") or 0)
+        locked_sh = float(fund_lots.get("locked_shares") or 0)
+        fund_all_locked = free_sh <= 1e-6 and locked_sh > 1e-6
+        fund_partial_locked = free_sh > 1e-6 and locked_sh > 1e-6
+        next_unlock_d = fund_lots.get("next_unlock_date")
+        next_unlock_days = int(fund_lots.get("next_unlock_days") or 0)
+    else:
+        free_sh = 0.0
+        locked_sh = 0.0
+        fund_all_locked = bool(is_fund and holding_days is not None and holding_days < 7)
+        fund_partial_locked = False
+        next_unlock_d = None
+        next_unlock_days = max(1, 7 - int(holding_days)) if fund_all_locked and holding_days is not None else 0
 
     if pnl_pct is None:
         return {
@@ -540,27 +554,43 @@ def advise_holding_action(
                 "push_rule": "trailing_stop",
             }
 
-    # 3. Hard take-profit target
+    # 3. Hard take-profit target (lot-aware for multi-buy mutual funds!)
     if holding.get("take_profit_pct") is not None:
         tp = float(holding["take_profit_pct"])
         if pnl_pct >= tp:
-            extra = "（注：公募未满7天赎回收1.5%惩罚费，可等满7天再卖）" if fund_locked_7d else ""
+            if fund_all_locked:
+                return {
+                    "action": "hold",
+                    "label": f"🎯 达止盈线（等满7天，还差{next_unlock_days}天）",
+                    "tone": "good",
+                    "reason": f"当前浮盈 +{pnl_pct:.2f}%，但全部份额均未满7天（赎回收1.5%惩罚费），建议等解锁后再卖",
+                    "push_rule": None,
+                }
+            if fund_partial_locked:
+                return {
+                    "action": "sell",
+                    "label": f"🎯 达止盈线：先卖已满7天 {free_sh:.2f} 份",
+                    "tone": "good",
+                    "reason": f"当前浮盈 +{pnl_pct:.2f}%（目标 +{tp:.1f}%）；按FIFO可先免惩罚费赎回 {free_sh:.2f} 份，其余 {locked_sh:.2f} 份于 {next_unlock_d} 解锁",
+                    "push_rule": "take_profit",
+                }
             return {
-                "action": "hold" if fund_locked_7d else "sell",
-                "label": "🎯 达止盈线（等满7天）" if fund_locked_7d else "🎯 达到止盈目标，建议分批卖出",
+                "action": "sell",
+                "label": "🎯 达到止盈目标，建议分批卖出",
                 "tone": "good",
-                "reason": f"当前浮盈 +{pnl_pct:.2f}%，已达设定目标 +{tp:.1f}%{extra}",
-                "push_rule": None if fund_locked_7d else "take_profit",
+                "reason": f"当前浮盈 +{pnl_pct:.2f}%，已达设定目标 +{tp:.1f}%",
+                "push_rule": "take_profit",
             }
 
-    # 4. Fund < 7 days soft lock notice
-    if fund_locked_7d:
-        rem = max(1, 7 - int(holding_days))
+    # 4. Fund all-locked < 7 days soft notice
+    if fund_all_locked:
+        rem = max(1, next_unlock_days)
+        unlock_note = f"（首批 {next_unlock_d} 解锁）" if next_unlock_d else ""
         return {
             "action": "hold",
-            "label": f"⏳ 持有未满7天（还差{rem}天免惩罚费）",
+            "label": f"⏳ 全部份额未满7天（还差{rem}天免惩罚费）",
             "tone": "neutral",
-            "reason": f"当前浮盈 {pnl_pct:+.2f}%；场外公募持有不足7自然日赎回收1.5%惩罚费，暂建议持有",
+            "reason": f"当前浮盈 {pnl_pct:+.2f}%；场外公募持有不足7自然日赎回收1.5%惩罚费{unlock_note}，暂建议持有",
             "push_rule": None,
         }
 
@@ -573,11 +603,12 @@ def advise_holding_action(
             ev.append(f"近5年高位({percentile:.1f}%)")
         if high_rsi:
             ev.append(f"RSI超买({rsi:.1f})")
+        lot_note = f"（可先卖已满7天的 {free_sh:.2f} 份，避开未满7天 {locked_sh:.2f} 份的1.5%惩罚费）" if fund_partial_locked else ""
         return {
             "action": "sell",
             "label": "🔴 高位超买，可考虑分批止盈",
             "tone": "warn",
-            "reason": f"已有浮盈 +{pnl_pct:.2f}% 且处于{'、'.join(ev)}，可考虑逢高兑现部分利润",
+            "reason": f"已有浮盈 +{pnl_pct:.2f}% 且处于{'、'.join(ev)}，可考虑逢高兑现部分利润{lot_note}",
             "push_rule": "advice_high_sell",
         }
 
@@ -612,4 +643,267 @@ def advise_holding_action(
         "tone": "neutral",
         "reason": f"当前浮盈亏 {pnl_pct:+.2f}%，暂未触及止盈/止损或极端估值区间",
         "push_rule": None,
+    }
+
+
+def simulate_averaging_down(
+    *,
+    shares: float,
+    avg_cost: float,
+    current_price: float,
+    market: str = "cn",
+    add_amount: float | None = None,
+    add_price: float | None = None,
+    target_loss_pct: float | None = None,
+) -> dict:
+    """Forward or reverse averaging-down (补仓摊薄成本) simulator.
+
+    - Forward mode (``add_amount`` given): compute new avg cost, new PnL%, and new breakeven gain%.
+    - Reverse mode (``target_loss_pct`` given, positive number like 5.0 meaning -5%): compute
+      required capital and shares to narrow floating loss to ``-target_loss_pct``.
+    """
+    shares = float(shares or 0)
+    avg_cost = float(avg_cost or 0)
+    cur_px = float(current_price or 0)
+    buy_px = float(add_price) if add_price is not None and float(add_price) > 0 else cur_px
+
+    if shares <= 0 or avg_cost <= 0 or cur_px <= 0 or buy_px <= 0:
+        raise ValueError("持仓份额、成本价、现价与补仓价必须大于 0")
+
+    old_cost_amt = shares * avg_cost
+    old_pnl_pct = (cur_px / avg_cost - 1.0) * 100.0
+    old_breakeven_pct = max(0.0, (avg_cost / cur_px - 1.0) * 100.0)
+
+    is_exchange = market in ("cn",)
+
+    if target_loss_pct is not None and add_amount is None:
+        tgt_loss = abs(float(target_loss_pct))
+        if tgt_loss >= abs(old_pnl_pct) and old_pnl_pct < 0:
+            raise ValueError(f"目标浮亏 (-{tgt_loss:.1f}%) 必须小于当前浮亏 ({old_pnl_pct:.1f}%)")
+        # Target new avg_cost such that (cur_px / target_cost - 1) == -tgt_loss / 100
+        denom = 1.0 - tgt_loss / 100.0
+        if denom <= 0:
+            raise ValueError("目标浮亏比例无效")
+        target_cost = cur_px / denom
+        if buy_px >= target_cost:
+            raise ValueError(f"补仓价 ({buy_px:.3f}) 高于或等于目标成本价 ({target_cost:.3f})，无法通过补仓达到该目标")
+        raw_need_shares = shares * (avg_cost - target_cost) / (target_cost - buy_px)
+        if is_exchange:
+            need_shares = float(max(100, int((raw_need_shares + 99.9999) // 100) * 100))
+        else:
+            need_shares = round(raw_need_shares, 2)
+        add_amount = round(need_shares * buy_px, 2)
+        add_shares = need_shares
+        mode = "reverse"
+    else:
+        amt = float(add_amount or 0)
+        if amt <= 0:
+            raise ValueError("补仓金额必须大于 0")
+        raw_shares = amt / buy_px
+        if is_exchange:
+            lot_shares = int(raw_shares // 100) * 100
+            add_shares = float(lot_shares) if lot_shares >= 100 else round(raw_shares, 2)
+            actual_amt = round(add_shares * buy_px, 2)
+        else:
+            add_shares = round(raw_shares, 2)
+            actual_amt = round(amt, 2)
+        add_amount = actual_amt
+        mode = "forward"
+
+    new_shares = shares + add_shares
+    new_cost_amt = old_cost_amt + add_amount
+    new_avg_cost = new_cost_amt / new_shares
+    new_pnl_pct = (cur_px / new_avg_cost - 1.0) * 100.0
+    new_breakeven_pct = max(0.0, (new_avg_cost / cur_px - 1.0) * 100.0)
+    cost_drop = avg_cost - new_avg_cost
+    cost_drop_pct = (cost_drop / avg_cost) * 100.0
+
+    warnings: list[str] = []
+    if is_exchange and add_shares < 100:
+        warnings.append("A股/ETF 场内买入最低 100 股/份，当前金额不足 1 手，已按理论份额试算")
+    if add_amount > old_cost_amt:
+        warnings.append(f"本次补仓金额（¥{add_amount:.0f}）超过原持仓成本（¥{old_cost_amt:.0f}），注意单标的仓位过重风险")
+    if new_breakeven_pct >= 25.0:
+        warnings.append(f"补仓后回本仍需上涨 +{new_breakeven_pct:.1f}%，建议先确认标的基本面与止损纪律")
+
+    return {
+        "mode": mode,
+        "add_price": round(buy_px, 4),
+        "add_amount": round(add_amount, 2),
+        "add_shares": round(add_shares, 2),
+        "old_avg_cost": round(avg_cost, 4),
+        "new_avg_cost": round(new_avg_cost, 4),
+        "cost_drop": round(cost_drop, 4),
+        "cost_drop_pct": round(cost_drop_pct, 2),
+        "old_shares": round(shares, 2),
+        "new_shares": round(new_shares, 2),
+        "old_cost_amount": round(old_cost_amt, 2),
+        "new_cost_amount": round(new_cost_amt, 2),
+        "old_pnl_pct": round(old_pnl_pct, 2),
+        "new_pnl_pct": round(new_pnl_pct, 2),
+        "old_breakeven_pct": round(old_breakeven_pct, 2),
+        "new_breakeven_pct": round(new_breakeven_pct, 2),
+        "warnings": warnings,
+    }
+
+
+def diagnose_losing_holding(
+    holding: dict,
+    percentile: float | None = None,
+    snap: dict | None = None,
+) -> dict | None:
+    """Diagnose a losing holding: breakeven math, stop-loss vs averaging-down verdict, and 3 preset plans."""
+    snap = snap or {}
+    pnl_pct = holding.get("pnl_pct")
+    last_price = holding.get("last_price")
+    avg_cost = float(holding.get("avg_cost") or 0)
+    shares = float(holding.get("shares") or 0)
+    cost_amt = float(holding.get("cost_amount") or 0)
+
+    if pnl_pct is None or last_price is None or avg_cost <= 0 or shares <= 0 or float(last_price) <= 0:
+        return None
+    if pnl_pct >= 0:
+        return None
+
+    cur_px = float(last_price)
+    loss_abs = abs(float(pnl_pct))
+    breakeven_pct = round((avg_cost / cur_px - 1.0) * 100.0, 2)
+    rsi = snap.get("rsi14")
+    trend = snap.get("trend")
+
+    if loss_abs >= 30.0:
+        severity = "重度深套"
+    elif loss_abs >= 15.0:
+        severity = "深度浮亏"
+    elif loss_abs >= 5.0:
+        severity = "中度浮亏"
+    else:
+        severity = "轻度回撤"
+
+    reasons: list[str] = [f"当前浮亏 -{loss_abs:.2f}%，原地回本需上涨 +{breakeven_pct:.2f}%"]
+    if percentile is not None:
+        reasons.append(f"近5年价格分位 {percentile:.1f}%")
+    if rsi is not None:
+        reasons.append(f"RSI14={rsi:.1f}")
+    if trend:
+        reasons.append(f"趋势：{trend}")
+
+    is_high = (percentile is not None and percentile >= 65) or (rsi is not None and rsi >= 60)
+    is_low = (percentile is not None and percentile <= 30) or (rsi is not None and rsi <= 35)
+
+    if is_high:
+        verdict = "avoid_add"
+        verdict_label = "🚫 偏高位被套：不建议盲目补仓"
+        tone = "warn"
+        suggestion = "当前价格仍处相对高位区间，盲目补仓容易放大亏损；建议严格遵守止损线，或等待回调至低分位/超卖区再评估。"
+    elif loss_abs >= 25.0:
+        verdict = "deep_caution"
+        verdict_label = "⚠️ 深度浮亏：先查逻辑再定去留"
+        tone = "warn"
+        suggestion = f"回本需涨 +{breakeven_pct:.1f}%，单纯靠补仓解套资金占用极大。建议先确认标的/行业未发生基本面恶化，必要时逢反弹分批换仓。"
+    elif is_low and loss_abs >= 5.0:
+        verdict = "staged_add"
+        verdict_label = "🟢 低位超卖：可考虑分批补仓摊薄"
+        tone = "good"
+        suggestion = "当前处于相对低位/超卖区，可将计划补仓资金拆为 2–3 批（如每再跌 5% 补一笔），同时控制单标的仓位上限。"
+    else:
+        verdict = "wait_observe"
+        verdict_label = "⏸️ 暂缓补仓：继续观察信号"
+        tone = "neutral"
+        suggestion = "浮亏幅度或估值分位尚未到极端低吸区，建议耐心等待更明确的超卖信号，或按既定止损线管理风险。"
+
+    presets: list[dict] = []
+    for label, ratio in (("轻仓补 25%", 0.25), ("中仓补 50%", 0.50), ("等额补 100%", 1.00)):
+        amt = round(cost_amt * ratio, 2)
+        if amt <= 0:
+            continue
+        try:
+            sim = simulate_averaging_down(
+                shares=shares,
+                avg_cost=avg_cost,
+                current_price=cur_px,
+                market=str(holding.get("market") or "cn"),
+                add_amount=amt,
+            )
+            presets.append({"label": label, **sim})
+        except ValueError:
+            continue
+
+    # Quantified recovery strategies tailored to this exact holding
+    is_exchange = str(holding.get("market") or "cn") == "cn"
+    t_shares = (
+        float(max(100, int((shares * 0.4) // 100) * 100))
+        if is_exchange and shares >= 200
+        else round(shares * 0.4, 2)
+    )
+    swing_gain_per_t = round(t_shares * cur_px * 0.05, 2)
+    cost_drop_per_t = round(swing_gain_per_t / shares, 4) if shares > 0 else 0.0
+    t_count_needed = int(round((avg_cost - cur_px) / cost_drop_per_t)) if cost_drop_per_t > 0 else 0
+
+    rebound1_px = round(cur_px * 1.10, 3)
+    rebound2_px = round(cur_px * 1.20, 3)
+    trim_shares = (
+        float(max(100, int((shares * 0.25) // 100) * 100))
+        if is_exchange and shares >= 400
+        else round(shares * 0.25, 2)
+    )
+    reclaimed_cash = round(trim_shares * rebound1_px + trim_shares * rebound2_px, 2)
+    guard_px = round(cur_px * 0.85, 3)
+
+    recovery_plans: list[dict] = [
+        {
+            "key": "swing_t",
+            "title": "方案一：底仓波段做 T 降本（不追加总资金）",
+            "fit": "适合不想继续加钱、标的波动较大的情况",
+            "recommended": verdict in ("avoid_add", "deep_caution"),
+            "steps": (
+                f"保留底仓，仅用约 {t_shares:g} 份（约40%仓位）做 5% 价差高抛低吸；"
+                f"每成功做 1 次约降本 ¥{swing_gain_per_t:.0f}（每股降 {cost_drop_per_t:.3f}），"
+                f"做 5 次可把成本降至 {max(cur_px, avg_cost - cost_drop_per_t * 5):.3f}（完全靠做 T 约需 {t_count_needed} 次）。"
+            ),
+        },
+        {
+            "key": "rebound_switch",
+            "title": "方案二：反弹分批减仓 + 换仓稳健资产（止血换血）",
+            "fit": "适合深套或偏高位被套、不愿死磕单只个股的情况",
+            "recommended": verdict in ("avoid_add", "deep_caution"),
+            "steps": (
+                f"设两档反弹减仓：涨至 {rebound1_px}（+10%）减 {trim_shares:g} 份，涨至 {rebound2_px}（+20%）再减 {trim_shares:g} 份，"
+                f"预计回笼约 ¥{reclaimed_cash:.0f} 转入宽基/红利/黄金 ETF，用组合收益覆盖单标的亏损。"
+            ),
+        },
+        {
+            "key": "staged_avg",
+            "title": "方案三：严格条件左侧分批补仓（控仓摊薄）",
+            "fit": "仅适合基本面无硬伤且价格回落至低分位/超卖区时",
+            "recommended": verdict == "staged_add",
+            "steps": (
+                "前置条件：等近 5 年分位 < 30% 或 RSI < 30 企稳后再分 2–3 批介入（每再跌 5%–8% 补一笔），"
+                "单次补仓不超过原投入的 25%–50%，严禁高位一次性重仓梭哈。"
+            ),
+        },
+        {
+            "key": "new_guard",
+            "title": "方案四：重设新防线（防二次深跌）",
+            "fit": "原止损线已失效时必须建立新风控锚点",
+            "recommended": loss_abs >= 15.0,
+            "steps": (
+                f"以现价 {cur_px} 下方 -15%（约 {guard_px}）或近期关键支撑位设为新底线，"
+                "跌破则果断减半仓，避免从深套演变为永久性本金损失。"
+            ),
+        },
+    ]
+
+    return {
+        "loss_pct": round(float(pnl_pct), 2),
+        "loss_amount": holding.get("pnl_amount"),
+        "breakeven_gain_pct": breakeven_pct,
+        "severity": severity,
+        "verdict": verdict,
+        "verdict_label": verdict_label,
+        "tone": tone,
+        "suggestion": suggestion,
+        "reasons": reasons,
+        "presets": presets,
+        "recovery_plans": recovery_plans,
     }

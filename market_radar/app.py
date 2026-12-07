@@ -27,7 +27,13 @@ from .quant import (
     build_v02_etf_rotation_snapshot,
     build_v03_ashare_multifactor_bundle,
 )
-from .recommend import advise_holding_action, advise_watchlist_action, score_item
+from .recommend import (
+    advise_holding_action,
+    advise_watchlist_action,
+    diagnose_losing_holding,
+    score_item,
+    simulate_averaging_down,
+)
 from .store import Store
 from .strategies import TEMPLATES, describe_rule, normalize_params, public_templates
 
@@ -280,6 +286,7 @@ def create_app(
             except ValueError:
                 snap = {}
             h["action_advice"] = advise_holding_action(h, h.get("last_percentile"), snap)
+            h["loss_diagnosis"] = diagnose_losing_holding(h, h.get("last_percentile"), snap)
         return holdings
 
     def _holiday_view(store: Store, engine: RadarEngine, settings: dict) -> dict:
@@ -435,6 +442,51 @@ def create_app(
         res = await app.state.engine.refresh_holdings(user_id=user["id"], force=True)
         holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
         return {"ok": True, "result": res, "holdings": holdings, "summary": _holdings_summary(holdings)}
+
+    @app.post("/api/holdings/{holding_id}/simulate-add")
+    async def simulate_holding_add(holding_id: int, request: Request):
+        user = require_auth(request)
+        h = app.state.store.get_holding(holding_id, user_id=user["id"])
+        if not h:
+            raise HTTPException(404, "持仓记录不存在")
+        body = await request.json()
+        cur_px = h.get("last_price") or h.get("avg_cost")
+        try:
+            sim = simulate_averaging_down(
+                shares=h["shares"],
+                avg_cost=h["avg_cost"],
+                current_price=float(cur_px),
+                market=h["market"],
+                add_amount=body.get("add_amount"),
+                add_price=body.get("add_price"),
+                target_loss_pct=body.get("target_loss_pct"),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"ok": True, "simulation": sim}
+
+    @app.post("/api/holdings/{holding_id}/convert")
+    async def convert_fund_holding(holding_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            conv = app.state.store.convert_fund_holding(
+                holding_id,
+                to_symbol=str(body.get("to_symbol") or ""),
+                to_name=str(body.get("to_name") or ""),
+                convert_shares=float(body.get("convert_shares") or 0),
+                from_nav=float(body.get("from_nav") or 0),
+                to_nav=float(body.get("to_nav") or 0),
+                to_shares=float(body["to_shares"]) if body.get("to_shares") not in (None, "") else None,
+                fee=float(body.get("fee") or 0),
+                txn_date=str(body.get("txn_date") or ""),
+                note=str(body.get("note") or ""),
+                user_id=user["id"],
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        return {"ok": True, "conversion": conv, "holdings": holdings, "summary": _holdings_summary(holdings)}
 
     @app.post("/api/holidays/sync")
     async def sync_holidays_now(request: Request):

@@ -1,6 +1,6 @@
 """SQLite persistence for users, watchlist items, settings, snapshots, and alert history."""
 
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import hmac
 import json
@@ -1054,7 +1054,12 @@ class Store:
             ).fetchall()
         else:
             rows = self.db.execute("SELECT * FROM holdings ORDER BY id DESC").fetchall()
-        return [_enrich_holding(dict(r)) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            txns = self._holding_txns_asc(int(d["id"])) if d.get("market") == "fund" else []
+            out.append(_enrich_holding(d, txns=txns))
+        return out
 
     def get_holding(self, holding_id: int, user_id: int | None = None) -> dict | None:
         if user_id is not None:
@@ -1067,7 +1072,18 @@ class Store:
                 "SELECT * FROM holdings WHERE id=?",
                 (int(holding_id),),
             ).fetchone()
-        return _enrich_holding(dict(row)) if row else None
+        if not row:
+            return None
+        d = dict(row)
+        txns = self._holding_txns_asc(int(d["id"])) if d.get("market") == "fund" else []
+        return _enrich_holding(d, txns=txns)
+
+    def _holding_txns_asc(self, holding_id: int) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT side, shares, price, txn_date FROM holding_txns WHERE holding_id=? ORDER BY txn_date ASC, id ASC",
+            (int(holding_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def find_holding_by_symbol(self, user_id: int, symbol: str, market: str) -> dict | None:
         row = self.db.execute(
@@ -1239,6 +1255,156 @@ class Store:
             cur = self.db.execute("DELETE FROM holdings WHERE id=? AND user_id=?", (int(holding_id), int(user_id)))
             return cur.rowcount > 0
 
+    def convert_fund_holding(
+        self,
+        from_holding_id: int,
+        *,
+        to_symbol: str,
+        to_name: str = "",
+        convert_shares: float,
+        from_nav: float,
+        to_nav: float,
+        to_shares: float | None = None,
+        fee: float = 0.0,
+        txn_date: str = "",
+        note: str = "",
+        user_id: int = 1,
+    ) -> dict:
+        """Atomically convert shares from one off-exchange mutual fund holding to another."""
+        src = self.get_holding(from_holding_id, user_id=user_id)
+        if not src:
+            raise ValueError("转出基金持仓不存在")
+        if src.get("market") != "fund":
+            raise ValueError("仅场外公募基金支持基金转换")
+
+        dst_sym = str(to_symbol or "").strip().upper()
+        if dst_sym.startswith("OF"):
+            dst_sym = dst_sym[2:]
+        dst_sym = dst_sym.split(".")[0]
+        if not re.fullmatch(r"\d{6}", dst_sym):
+            raise ValueError(f"转入基金代码应为 6 位数字: {to_symbol}")
+        if dst_sym == str(src["symbol"]).strip().upper():
+            raise ValueError("转入基金不能与转出基金相同")
+
+        qty = float(convert_shares or 0)
+        f_nav = float(from_nav or 0)
+        t_nav = float(to_nav or 0)
+        conv_fee = max(0.0, float(fee or 0))
+        if qty <= 0 or qty > float(src["shares"]) + 1e-6:
+            raise ValueError(f"转出份额 ({qty}) 无效或超过当前持有份额 ({src['shares']})")
+        if f_nav <= 0 or t_nav <= 0:
+            raise ValueError("转出净值与转入净值必须大于 0")
+
+        gross_amt = round(qty * f_nav, 2)
+        net_amt = round(gross_amt - conv_fee, 2)
+        if net_amt <= 0:
+            raise ValueError("扣除转换费后净额必须大于 0")
+
+        in_shares = (
+            round(float(to_shares), 2)
+            if to_shares is not None and float(to_shares) > 0
+            else round(net_amt / t_nav, 2)
+        )
+        if in_shares <= 0:
+            raise ValueError("转入确认份额必须大于 0")
+
+        d_str = str(txn_date or "").strip() or date.today().isoformat()
+        dst_label = str(to_name or "").strip() or dst_sym
+        src_label = src.get("name") or src["symbol"]
+        free_before = float((src.get("fund_lots") or {}).get("free_shares") or 0)
+        penalty_shares = round(max(0.0, qty - free_before), 2)
+
+        rem_src_shares = max(0.0, round(float(src["shares"]) - qty, 4))
+        existing_dst = self.find_holding_by_symbol(user_id, dst_sym, "fund")
+        now = time.time()
+        extra_note = f"（{note.strip()}）" if note.strip() else ""
+        out_note = f"基金转换转出至 {dst_label}({dst_sym}){extra_note}"
+        in_note = f"由 {src_label}({src['symbol']}) 转换转入{extra_note}"
+
+        with self.db:
+            # 1. Deduct from source fund
+            self.db.execute(
+                """
+                INSERT INTO holding_txns(holding_id, user_id, side, shares, price, txn_date, note, created_at)
+                VALUES(?, ?, 'sell', ?, ?, ?, ?, ?)
+                """,
+                (int(from_holding_id), int(user_id), qty, f_nav, d_str, out_note, now),
+            )
+            if rem_src_shares <= 1e-6:
+                self.db.execute(
+                    "UPDATE holdings SET shares=0, enabled=0 WHERE id=? AND user_id=?",
+                    (int(from_holding_id), int(user_id)),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE holdings SET shares=? WHERE id=? AND user_id=?",
+                    (rem_src_shares, int(from_holding_id), int(user_id)),
+                )
+
+            # 2. Credit into target fund (merge if exists, else create)
+            if existing_dst:
+                dst_id = int(existing_dst["id"])
+                old_sh = float(existing_dst["shares"] or 0)
+                old_cost = float(existing_dst["avg_cost"] or 0)
+                new_dst_shares = round(old_sh + in_shares, 4)
+                new_dst_cost = round((old_sh * old_cost + in_shares * t_nav) / new_dst_shares, 4)
+                new_dst_peak = max(float(existing_dst.get("peak_price") or new_dst_cost), t_nav)
+                self.db.execute(
+                    """
+                    UPDATE holdings
+                    SET shares=?, avg_cost=?, peak_price=?, enabled=1
+                    WHERE id=? AND user_id=?
+                    """,
+                    (new_dst_shares, new_dst_cost, new_dst_peak, dst_id, int(user_id)),
+                )
+            else:
+                cur = self.db.execute(
+                    """
+                    INSERT INTO holdings(
+                        user_id, symbol, market, name, shares, avg_cost, buy_date,
+                        take_profit_pct, stop_loss_pct, trailing_stop_pct, peak_price,
+                        cooldown_minutes, notes, enabled, last_price, created_at
+                    ) VALUES(?, ?, 'fund', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        int(user_id),
+                        dst_sym,
+                        dst_label,
+                        in_shares,
+                        t_nav,
+                        d_str,
+                        src.get("take_profit_pct"),
+                        src.get("stop_loss_pct"),
+                        src.get("trailing_stop_pct"),
+                        t_nav,
+                        int(src.get("cooldown_minutes") or 120),
+                        in_note,
+                        t_nav,
+                        now,
+                    ),
+                )
+                dst_id = int(cur.lastrowid)
+
+            self.db.execute(
+                """
+                INSERT INTO holding_txns(holding_id, user_id, side, shares, price, txn_date, note, created_at)
+                VALUES(?, ?, 'buy', ?, ?, ?, ?, ?)
+                """,
+                (dst_id, int(user_id), in_shares, t_nav, d_str, in_note, now),
+            )
+
+        return {
+            "from_holding": self.get_holding(from_holding_id, user_id=user_id),
+            "to_holding": self.get_holding(dst_id, user_id=user_id),
+            "convert_shares": round(qty, 2),
+            "gross_amount": gross_amt,
+            "fee": round(conv_fee, 2),
+            "net_amount": net_amt,
+            "to_shares": in_shares,
+            "penalty_shares": penalty_shares,
+            "txn_date": d_str,
+        }
+
     def list_holding_txns(self, holding_id: int, user_id: int = 1) -> list[dict]:
         rows = self.db.execute(
             "SELECT * FROM holding_txns WHERE holding_id=? AND user_id=? ORDER BY id DESC LIMIT 100",
@@ -1329,7 +1495,110 @@ def _opt_float(value) -> float | None:
     return float(value)
 
 
-def _enrich_holding(d: dict) -> dict:
+def _compute_fund_lot_status(
+    txns: list[dict],
+    current_shares: float,
+    fallback_buy_date: str,
+    today: date | None = None,
+) -> dict:
+    """Compute exact FIFO remaining lots and 7-day penalty-free status for a mutual fund holding."""
+    today = today or date.today()
+    lots: list[dict] = []
+    for t in txns:
+        side = str(t.get("side") or "buy")
+        qty = float(t.get("shares") or 0)
+        d_str = str(t.get("txn_date") or fallback_buy_date or today.isoformat()).strip()
+        if qty <= 0:
+            continue
+        if side == "buy":
+            lots.append({"buy_date": d_str, "shares": qty})
+        elif side == "sell":
+            rem = qty
+            kept: list[dict] = []
+            for lot in lots:
+                if rem <= 1e-6:
+                    kept.append(lot)
+                elif lot["shares"] <= rem + 1e-6:
+                    rem -= lot["shares"]
+                else:
+                    lot["shares"] = round(lot["shares"] - rem, 4)
+                    rem = 0.0
+                    kept.append(lot)
+            lots = kept
+
+    # Reconcile if user manually edited shares directly
+    lot_sum = sum(l["shares"] for l in lots)
+    if current_shares > 1e-6:
+        if not lots:
+            lots = [{"buy_date": fallback_buy_date or today.isoformat(), "shares": current_shares}]
+        elif abs(lot_sum - current_shares) > 1e-3:
+            diff = current_shares - lot_sum
+            if diff > 0:
+                lots.append({"buy_date": fallback_buy_date or today.isoformat(), "shares": round(diff, 4)})
+            else:
+                # Trim from oldest FIFO
+                rem = -diff
+                kept = []
+                for lot in lots:
+                    if rem <= 1e-6:
+                        kept.append(lot)
+                    elif lot["shares"] <= rem + 1e-6:
+                        rem -= lot["shares"]
+                    else:
+                        lot["shares"] = round(lot["shares"] - rem, 4)
+                        rem = 0.0
+                        kept.append(lot)
+                lots = kept
+    else:
+        lots = []
+
+    free_shares = 0.0
+    locked_shares = 0.0
+    detailed: list[dict] = []
+    locked_lots: list[dict] = []
+
+    for lot in lots:
+        b_str = lot["buy_date"]
+        try:
+            b_date = date.fromisoformat(b_str)
+        except ValueError:
+            b_date = today
+        days_held = max(0, (today - b_date).days)
+        is_free = days_held >= 7
+        unlock_d = b_date + timedelta(days=7)
+        days_left = max(0, 7 - days_held)
+        sh = round(lot["shares"], 4)
+        entry = {
+            "buy_date": b_date.isoformat(),
+            "shares": sh,
+            "days_held": days_held,
+            "free": is_free,
+            "unlock_date": unlock_d.isoformat(),
+            "days_left": days_left,
+        }
+        detailed.append(entry)
+        if is_free:
+            free_shares += sh
+        else:
+            locked_shares += sh
+            locked_lots.append(entry)
+
+    locked_lots.sort(key=lambda x: x["unlock_date"])
+    next_unlock = locked_lots[0] if locked_lots else None
+
+    return {
+        "free_shares": round(free_shares, 2),
+        "locked_shares": round(locked_shares, 2),
+        "all_free": locked_shares <= 1e-6 and free_shares > 1e-6,
+        "any_free": free_shares > 1e-6,
+        "next_unlock_date": next_unlock["unlock_date"] if next_unlock else None,
+        "next_unlock_days": next_unlock["days_left"] if next_unlock else 0,
+        "next_unlock_shares": next_unlock["shares"] if next_unlock else 0.0,
+        "lots": detailed,
+    }
+
+
+def _enrich_holding(d: dict, *, txns: list[dict] | None = None) -> dict:
     shares = float(d.get("shares") or 0)
     avg_cost = float(d.get("avg_cost") or 0)
     last_price = d.get("last_price")
@@ -1364,5 +1633,12 @@ def _enrich_holding(d: dict) -> dict:
         except ValueError:
             holding_days = None
     d["holding_days"] = holding_days
-    d["fund_7d_free"] = (d.get("market") == "fund" and holding_days is not None and holding_days >= 7)
+
+    if d.get("market") == "fund":
+        lot_status = _compute_fund_lot_status(txns or [], shares, buy_date_str)
+        d["fund_lots"] = lot_status
+        d["fund_7d_free"] = bool(lot_status["any_free"])
+    else:
+        d["fund_lots"] = None
+        d["fund_7d_free"] = False
     return d

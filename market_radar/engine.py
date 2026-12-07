@@ -1026,13 +1026,23 @@ class RadarEngine:
                         cooldown,
                     ))
             if updated.get("fund_7d_free"):
+                fl = updated.get("fund_lots") or {}
+                free_sh = fl.get("free_shares", updated["shares"])
+                locked_sh = fl.get("locked_shares", 0)
+                # Key by unlocked free share count so each newly-unlocked batch notifies once
+                free_key = f"fund_7d_free:{free_sh:.2f}"
+                extra_locked = (
+                    f"（另有 {locked_sh:.2f} 份未满7天，下批 {fl.get('next_unlock_date')} 解锁）"
+                    if locked_sh and locked_sh > 0
+                    else "（全部份额已免 1.5% 惩罚费）"
+                )
                 h_alerts.append((
-                    "fund_7d_free",
+                    free_key,
                     "持仓提醒",
-                    f"✅ {label} 持有已满 7 天（免 1.5% 惩罚费）",
-                    f"买入日 {updated['buy_date']}（已持有 {updated['holding_days']} 自然日）\n"
-                    f"现净值 {quote.price} · 成本 {updated['avg_cost']} · 浮盈 {pnl_pct:+.2f}%",
-                    365 * 24 * 60,  # once-only reminder
+                    f"✅ {label} 已有 {free_sh:.2f} 份满 7 天（免 1.5% 惩罚费）",
+                    f"可免惩罚费赎回份额：{free_sh:.2f} 份{extra_locked}\n"
+                    f"现净值 {quote.price} · 均价 {updated['avg_cost']} · 浮盈 {pnl_pct:+.2f}%",
+                    365 * 24 * 60,  # once per unlocked share milestone
                 ))
 
             # Market-driven buy-add / high-sell advice push (when not already covered by hard rules)
