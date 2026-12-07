@@ -1,0 +1,19 @@
+services:
+  cn-proxy:
+    image: ubuntu/squid:latest
+    container_name: market-radar-cn-proxy
+    restart: unless-stopped
+    # CRITICAL: Bind ONLY to your fnOS Tailscale IP (e.g. 100.64.1.2), NEVER 0.0.0.0!
+    # Run `tailscale ip -4` on fnOS and put TAILSCALE_IP=100.x.y.z in .env alongside this file.
+    ports:
+      - "${TAILSCALE_IP:?Please set TAILSCALE_IP from tailscale ip -4}:8888:8888"
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+    read_only: true
+    tmpfs:
+      - /var/spool/squid:uid=13,gid=13,mode=0750
+      - /var/log/squid:uid=13,gid=13,mode=0750
+      - /run:mode=0755
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true

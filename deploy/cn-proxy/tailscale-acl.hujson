@@ -1,0 +1,25 @@
+// Tailscale ACL Policy (Access Controls -> JSON editor)
+// Principle of least privilege:
+// - tag:overseas-radar (your Oracle/overseas VPS) can ONLY reach tag:fnos-proxy on TCP port 8888
+// - Cannot reach fnOS SSH (22), web UI (5666), SMB (445), or any other LAN device
+// - Do NOT enable --advertise-routes on fnOS!
+{
+  "tagOwners": {
+    "tag:overseas-radar": ["autogroup:admin"],
+    "tag:fnos-proxy": ["autogroup:admin"]
+  },
+  "acls": [
+    // Admin personal devices (Mac/iPhone) keep normal access to your own devices
+    {
+      "action": "accept",
+      "src": ["autogroup:admin"],
+      "dst": ["*:*"]
+    },
+    // Overseas Market Radar server -> ONLY fnOS proxy port 8888
+    {
+      "action": "accept",
+      "src": ["tag:overseas-radar"],
+      "dst": ["tag:fnos-proxy:8888"]
+    }
+  ]
+}

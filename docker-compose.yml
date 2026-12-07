@@ -12,6 +12,8 @@ services:
       - BARK_URL=${BARK_URL:-}
       - POLL_INTERVAL_SECONDS=${POLL_INTERVAL_SECONDS:-60}
       - TZ_OFFSET_HOURS=${TZ_OFFSET_HOURS:-8}
+      - CN_DATA_SOURCE=${CN_DATA_SOURCE:-auto}
+      - CN_HTTP_PROXY=${CN_HTTP_PROXY:-}
     volumes:
       - ./data:/app/data
 
