@@ -1940,6 +1940,16 @@ def evaluate_open_t_trades(holding: dict, *, now_dt=None) -> list[dict]:
                 summary = f"已买 {qty:g}股 @ {entry_px} → 目标高抛 {op}{tgt}（{d_txt}）"
 
         eod_warn = False
+        days_open = 0
+        if t.get("trade_date"):
+            try:
+                from datetime import date as _date
+                ref_day = now_dt.date() if now_dt is not None else _date.today()
+                days_open = max(0, (ref_day - _date.fromisoformat(str(t["trade_date"])[:10])).days)
+            except ValueError:
+                days_open = 0
+        if days_open > 0:
+            label = f"{label}（跨日{days_open}天）"
         if mkt == "cn" and not hit and now_dt is not None:
             hhmm = now_dt.hour * 100 + now_dt.minute
             if 1440 <= hhmm <= 1500 and str(t.get("trade_date") or "") == now_dt.date().isoformat():

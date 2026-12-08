@@ -3760,6 +3760,27 @@ async function openHoldingTModal(h) {
         }
       });
 
+      const toTxnBtn = document.createElement("button");
+      toTxnBtn.type = "button";
+      toTxnBtn.className = "btn sm";
+      toTxnBtn.textContent = ot.direction === "reverse" ? "不接回，转减仓" : "不卖了，转加仓";
+      toTxnBtn.addEventListener("click", async () => {
+        const msg = ot.direction === "reverse"
+          ? `确认不再接回？将把 ${ot.shares} 股 @ ${ot.entry_price} 转为正式减仓卖出并扣减底仓股数。`
+          : `确认不再高抛？将把 ${ot.shares} 股 @ ${ot.entry_price} 转为正式加仓买入并增加底仓股数。`;
+        if (!confirm(msg)) return;
+        try {
+          const res = await api(`/api/holdings/${h.id}/t-trades/${ot.id}/to-txn`, { method: "POST" });
+          toast(res.side === "sell" ? `已转为正式减仓 ${res.shares} 股` : `已转为正式加仓 ${res.shares} 股`);
+          await loadState();
+          const updated = (res.holdings || []).find((x) => x.id === h.id) || res.holding;
+          if (updated && Number(updated.shares || 0) > 0) openHoldingTModal(updated);
+          else $("holding-t-modal").close();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "btn sm ghost";
@@ -3777,7 +3798,7 @@ async function openHoldingTModal(h) {
         }
       });
 
-      row.append(pxInput, feeInput, closeBtn, cancelBtn);
+      row.append(pxInput, feeInput, closeBtn, toTxnBtn, cancelBtn);
       card.append(head, row);
       openBox.appendChild(card);
     }

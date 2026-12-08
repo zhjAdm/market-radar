@@ -662,6 +662,25 @@ def create_app(
             "summary": _holdings_summary(holdings),
         }
 
+    @app.post("/api/holdings/{holding_id}/t-trades/{t_id}/to-txn")
+    async def convert_open_t_trade_to_txn(holding_id: int, t_id: int, request: Request):
+        user = require_auth(request)
+        try:
+            res = app.state.store.convert_open_t_to_txn(holding_id, t_id, user_id=user["id"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), res["holding"])
+        return {
+            "ok": True,
+            "side": res["side"],
+            "shares": res["shares"],
+            "price": res["price"],
+            "holding": enriched_one,
+            "holdings": holdings,
+            "summary": _holdings_summary(holdings),
+        }
+
     @app.delete("/api/holdings/{holding_id}/t-trades/{t_id}")
     async def delete_holding_t_trade(holding_id: int, t_id: int, request: Request):
         user = require_auth(request)

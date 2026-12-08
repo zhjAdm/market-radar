@@ -1016,3 +1016,16 @@ def test_open_half_t_trade_target_alert_and_close(tmp_path: Path):
         assert r_ch.status_code == 200
         assert r_ch.json()["ok"] is True
         assert len(r_ch.json()["points"]) >= 3
+
+        # 5. Open another reverse-T (300 shares) and convert it to a formal sell txn instead of buying back
+        ro2 = client.post(
+            f"/api/holdings/{hid}/t-trade/open",
+            json={"direction": "reverse", "shares": 300, "entry_price": 12.20, "target_price": 11.80},
+        )
+        assert ro2.status_code == 200
+        open_id2 = ro2.json()["t_trade"]["id"]
+        r_conv = client.post(f"/api/holdings/{hid}/t-trades/{open_id2}/to-txn")
+        assert r_conv.status_code == 200
+        assert r_conv.json()["side"] == "sell"
+        assert r_conv.json()["holding"]["shares"] == 700.0
+        assert r_conv.json()["holding"]["open_t_status"] == []

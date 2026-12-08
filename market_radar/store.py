@@ -1383,6 +1383,52 @@ class Store:
             "holding": self.get_holding(holding_id, user_id=user_id),
         }
 
+    def convert_open_t_to_txn(self, holding_id: int, t_id: int, *, user_id: int = 1) -> dict:
+        """Convert an unclosed half-leg T-trade into a formal buy/sell holding transaction."""
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            raise ValueError("持仓记录不存在")
+        row = self.db.execute(
+            "SELECT * FROM holding_t_trades WHERE id=? AND holding_id=? AND user_id=?",
+            (int(t_id), int(holding_id), int(user_id)),
+        ).fetchone()
+        if not row:
+            raise ValueError("做 T 记录不存在")
+        if row["status"] != "open":
+            raise ValueError("仅进行中的半边做 T 可转为正式加减仓")
+
+        is_rev = row["direction"] == "reverse"
+        side = "sell" if is_rev else "buy"
+        px = float(row["sell_price"]) if is_rev else float(row["buy_price"])
+        qty = float(row["shares"])
+        base_note = str(row["note"] or "").strip()
+        note = f"{'反T未接回转正式减仓' if is_rev else '正T未高抛转正式加仓'}" + (f"（{base_note}）" if base_note else "")
+
+        updated = self.trade_holding(
+            holding_id,
+            side=side,
+            shares=qty,
+            price=px,
+            txn_date=str(row["trade_date"] or date.today().isoformat()),
+            note=note,
+            user_id=user_id,
+        )
+        with self.db:
+            self.db.execute(
+                "DELETE FROM holding_t_trades WHERE id=? AND holding_id=? AND user_id=?",
+                (int(t_id), int(holding_id), int(user_id)),
+            )
+            self.db.execute(
+                "DELETE FROM holding_cooldown WHERE holding_id=? AND rule LIKE ?",
+                (int(holding_id), f"t_open_%:{int(t_id)}%"),
+            )
+        return {
+            "side": side,
+            "shares": qty,
+            "price": px,
+            "holding": self.get_holding(holding_id, user_id=user_id) or updated,
+        }
+
     def delete_t_trade(self, holding_id: int, t_id: int, *, user_id: int = 1) -> dict | None:
         """Delete a mistakenly entered T-trade record and restore holding avg_cost if it was closed."""
         cur = self.get_holding(holding_id, user_id=user_id)
