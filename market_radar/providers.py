@@ -58,6 +58,11 @@ class Quote:
     pb: float | None = None
     percentile: float | None = None  # 0..100, filled from cached daily history by the engine
     date: str | None = None  # exchange-local trade date "YYYY-MM-DD"
+    day_open: float | None = None
+    day_high: float | None = None
+    day_low: float | None = None
+    prev_close: float | None = None
+    vwap: float | None = None  # intraday volume-weighted average price (分时均价)
 
 
 @dataclass
@@ -124,7 +129,7 @@ async def fetch_cn_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
     secid = to_eastmoney_secid(symbol)
     resp = await client.get(
         "https://push2.eastmoney.com/api/qt/stock/get",
-        params={"secid": secid, "fields": "f43,f57,f58,f59,f60,f86,f162,f167,f170"},
+        params={"secid": secid, "fields": "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f71,f86,f162,f167,f170"},
         headers=EM_HEADERS,
     )
     resp.raise_for_status()
@@ -135,12 +140,36 @@ async def fetch_cn_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
     decimals = int(data.get("f59") or 2)
     scale = 10**decimals
     price = float(data["f43"]) / scale
+
+    def _px(key: str) -> float | None:
+        raw = data.get(key)
+        if raw in (None, "-"):
+            return None
+        try:
+            v = float(raw) / scale
+            return round(v, decimals) if v > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    day_high = _px("f44")
+    day_low = _px("f45")
+    day_open = _px("f46")
+    prev_close = _px("f60")
+    vwap = _px("f71")
+    if vwap is None:
+        try:
+            vol_lots = float(data.get("f47") or 0)
+            amt = float(data.get("f48") or 0)
+            if vol_lots > 0 and amt > 0:
+                vwap = round(amt / (vol_lots * 100.0), decimals)
+        except (TypeError, ValueError):
+            pass
+
     change_raw = data.get("f170")
     if change_raw not in (None, "-"):
         change_pct = round(float(change_raw) / 100.0, 2)
     else:
-        prev = float(data.get("f60") or 0) / scale
-        change_pct = round((price - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+        change_pct = round((price - prev_close) / prev_close * 100.0, 2) if prev_close and prev_close > 0 else 0.0
 
     def _ratio(key: str) -> float | None:
         raw = data.get(key)
@@ -164,6 +193,11 @@ async def fetch_cn_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
         pe=_ratio("f162"),
         pb=_ratio("f167"),
         date=trade_date,
+        day_open=day_open,
+        day_high=day_high,
+        day_low=day_low,
+        prev_close=prev_close,
+        vwap=vwap,
     )
 
 
@@ -260,6 +294,19 @@ async def fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str, market: str)
         prev = earlier[-1].close if earlier else meta.get("chartPreviousClose")
     change_pct = round((price - float(prev)) / float(prev) * 100.0, 2) if prev and float(prev) > 0 else 0.0
 
+    def _y_pos(val) -> float | None:
+        try:
+            f = float(val)
+            return round(f, 4 if market == "fx" else 3) if f > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    y_high = _y_pos(meta.get("regularMarketDayHigh"))
+    y_low = _y_pos(meta.get("regularMarketDayLow"))
+    y_open = _y_pos(meta.get("regularMarketOpen"))
+    y_prev = _y_pos(prev)
+    y_vwap = round((y_high + y_low + price) / 3.0, 3) if (y_high and y_low) else None
+
     return Quote(
         symbol=symbol,
         market=market,
@@ -268,6 +315,11 @@ async def fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str, market: str)
         change_pct=change_pct,
         currency=str(meta.get("currency") or ""),
         date=trade_date,
+        day_open=y_open,
+        day_high=y_high,
+        day_low=y_low,
+        prev_close=y_prev,
+        vwap=y_vwap,
     )
 
 
@@ -342,6 +394,28 @@ async def fetch_tencent_quote(client: httpx.AsyncClient, symbol: str, market: st
             except ValueError:
                 pass
 
+    def _t_pos(idx: int) -> float | None:
+        if len(parts) <= idx or not parts[idx]:
+            return None
+        try:
+            v = float(parts[idx])
+            return round(v, 3) if v > 0 else None
+        except ValueError:
+            return None
+
+    t_prev = _t_pos(4)
+    t_open = _t_pos(5)
+    t_high = _t_pos(33)
+    t_low = _t_pos(34)
+    t_vwap = _t_pos(51) if market == "cn" else None
+    if t_vwap is None and market == "cn":
+        vol_lots = _t_pos(36)
+        amt_wan = _t_pos(37)
+        if vol_lots and amt_wan:
+            t_vwap = round((amt_wan * 10000.0) / (vol_lots * 100.0), 3)
+    if t_vwap is None and t_high and t_low:
+        t_vwap = round((t_high + t_low + price) / 3.0, 3)
+
     currency = {"cn": "CNY", "hk": "HKD", "us": "USD"}.get(market, "")
     return Quote(
         symbol=symbol,
@@ -353,6 +427,11 @@ async def fetch_tencent_quote(client: httpx.AsyncClient, symbol: str, market: st
         pe=pe,
         pb=pb,
         date=_parse_tencent_date(parts[30]) if len(parts) > 30 else None,
+        day_open=t_open,
+        day_high=t_high,
+        day_low=t_low,
+        prev_close=t_prev,
+        vwap=t_vwap,
     )
 
 

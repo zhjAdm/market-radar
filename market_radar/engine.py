@@ -25,7 +25,9 @@ from .recommend import (
     FUND_ROTATION_UNIVERSE,
     advise_holding_action,
     advise_watchlist_action,
+    enrich_intraday_snapshot,
     evaluate_fund_metrics,
+    evaluate_intraday_t,
     evaluate_recovery_plan,
     format_fund_rotation_push,
     format_recommendations_push,
@@ -771,6 +773,7 @@ class RadarEngine:
                 if quote.percentile is None and len(merged) >= 10:
                     quote.percentile = compute_percentile(quote.price, [b.close for b in merged[-1250:]])
                 snap_val = indicators.snapshot(merged, close_only=(item["market"] == "fund")) if merged else {}
+                snap_val = enrich_intraday_snapshot(snap_val, quote, merged)
                 bars_cache[key] = (merged, snap_val)
 
             bars, snap = bars_cache[key]
@@ -1045,6 +1048,7 @@ class RadarEngine:
                 if quote.percentile is None and len(merged) >= 10:
                     quote.percentile = compute_percentile(quote.price, [b.close for b in merged[-1250:]])
                 snap_val = indicators.snapshot(merged, close_only=(h["market"] == "fund")) if merged else {}
+                snap_val = enrich_intraday_snapshot(snap_val, quote, merged)
                 bars_cache[key] = (merged, snap_val)
 
             _, h_snap = bars_cache[key]
@@ -1189,6 +1193,26 @@ class RadarEngine:
                             f"{detail_txt}",
                             max(240, cooldown),
                         ))
+
+            # Intraday T+0 radar alerts for exchange-traded stocks/ETFs (cn/hk/us only)
+            it_res = evaluate_intraday_t(
+                market=updated["market"],
+                last_price=quote.price,
+                change_pct=quote.change_pct,
+                snap=h_snap,
+                has_position=True,
+                shares=float(updated.get("shares") or 0),
+                now_dt=now_dt,
+            )
+            if it_res and it_res.get("push_rule"):
+                t_day = quote.date or now_dt.date().isoformat()
+                h_alerts.append((
+                    f"{it_res['push_rule']}:{t_day}",
+                    "日内做T",
+                    f"{it_res['label']} · {label}",
+                    f"{it_res['reason']}\n持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
+                    max(120, cooldown),
+                ))
 
             for rule_key, group, title, body, cd in h_alerts:
                 if not self.store.can_alert_holding(updated["id"], rule_key, cd):

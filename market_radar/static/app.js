@@ -228,6 +228,9 @@ function renderItems() {
     const recBox = renderRecBox(item.recommendation, item.action_advice);
     if (recBox) card.appendChild(recBox);
 
+    const tStrip = renderIntradayTStrip(item.intraday_t);
+    if (tStrip) card.appendChild(tStrip);
+
     const panel = renderIndicatorPanel(item);
     if (panel) card.appendChild(panel);
 
@@ -1174,6 +1177,36 @@ $("btn-test-bark").addEventListener("click", async () => {
 
 function parseJSON(text) {
   try { return text ? JSON.parse(text) : {}; } catch { return {}; }
+}
+
+function renderIntradayTStrip(it) {
+  if (!it) return null;
+  const pivotTip =
+    it.pivot_s1 && it.pivot_r1
+      ? `（Pivot 支撑 S1: ${it.pivot_s1} / 压力 R1: ${it.pivot_r1}）`
+      : "";
+  if (it.signal === "t_buy" || it.signal === "t_sell" || it.signal === "avoid_knife") {
+    const box = document.createElement("div");
+    box.className = `rec-box ${it.tone || "neutral"}`;
+    box.title = `${it.reason}${pivotTip}`;
+    const hd = document.createElement("div");
+    hd.className = "rec-score";
+    hd.textContent = `${it.label}（${it.anchor_source} ${it.anchor_price} · ${it.vwap_dev_pct >= 0 ? "+" : ""}${it.vwap_dev_pct}%）`;
+    const sub = document.createElement("div");
+    sub.className = "rec-summary";
+    sub.textContent = it.reason;
+    box.append(hd, sub);
+    return box;
+  }
+  const line = document.createElement("div");
+  line.className = "holding-rules-line";
+  line.title = `${it.reason}${pivotTip}`;
+  if (it.signal === "unsuitable") {
+    line.textContent = it.label;
+  } else {
+    line.textContent = `${it.label} · ${it.anchor_source} ${it.anchor_price} · 低吸 ≤${it.t_buy_price} · 高抛 ≥${it.t_sell_price}`;
+  }
+  return line;
 }
 
 function renderIndicatorPanel(item) {
@@ -2316,6 +2349,9 @@ function renderHoldings() {
       advBox.append(aHead, aSub);
       card.appendChild(advBox);
     }
+
+    const hTStrip = renderIntradayTStrip(h.intraday_t);
+    if (hTStrip) card.appendChild(hTStrip);
 
     // Active adopted recovery plan progress strip on the card
     if (h.recovery_plan && h.recovery_progress) {

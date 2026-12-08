@@ -33,6 +33,7 @@ from .recommend import (
     advise_watchlist_action,
     build_recovery_plan_state,
     diagnose_losing_holding,
+    evaluate_intraday_t,
     evaluate_recovery_plan,
     score_item,
     simulate_averaging_down,
@@ -277,6 +278,7 @@ def create_app(
         return {"ok": True}
 
     def _enrich_items(items: list[dict]) -> list[dict]:
+        now_dt = datetime.now(app.state.engine.tz)
         for it in items:
             try:
                 snap = json.loads(it.get("last_indicators") or "{}")
@@ -287,9 +289,18 @@ def create_app(
             it["action_advice"] = advise_watchlist_action(
                 it.get("last_percentile"), snap, it.get("last_change_pct"), rec
             )
+            it["intraday_t"] = evaluate_intraday_t(
+                market=it.get("market") or "cn",
+                last_price=it.get("last_price"),
+                change_pct=it.get("last_change_pct"),
+                snap=snap,
+                has_position=False,
+                now_dt=now_dt,
+            )
         return items
 
     def _enrich_holdings(holdings: list[dict]) -> list[dict]:
+        now_dt = datetime.now(app.state.engine.tz)
         for h in holdings:
             try:
                 snap = json.loads(h.get("last_indicators") or "{}")
@@ -298,6 +309,15 @@ def create_app(
             h["action_advice"] = advise_holding_action(h, h.get("last_percentile"), snap)
             h["loss_diagnosis"] = diagnose_losing_holding(h, h.get("last_percentile"), snap)
             h["recovery_progress"] = evaluate_recovery_plan(h)
+            h["intraday_t"] = evaluate_intraday_t(
+                market=h.get("market") or "cn",
+                last_price=h.get("last_price"),
+                change_pct=h.get("last_change_pct"),
+                snap=snap,
+                has_position=True,
+                shares=float(h.get("shares") or 0),
+                now_dt=now_dt,
+            )
         return holdings
 
     def _holiday_view(store: Store, engine: RadarEngine, settings: dict) -> dict:

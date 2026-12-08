@@ -1702,3 +1702,190 @@ def evaluate_recovery_plan(holding: dict) -> dict | None:
         "next_step": next_step,
         "steps": evaluated_steps,
     }
+
+
+def enrich_intraday_snapshot(snap: dict, quote, bars: list | None = None) -> dict:
+    """Attach intraday OHLC/VWAP and classic Pivot S1/R1 levels to an indicator snapshot."""
+    out = dict(snap or {})
+    if quote is None or str(getattr(quote, "market", "")).lower() not in ("cn", "hk", "us"):
+        return out
+
+    # Classic Pivot levels from the previous completed daily bar
+    if bars:
+        prev_bar = None
+        q_date = getattr(quote, "date", None)
+        if q_date and bars[-1].date == q_date:
+            if len(bars) >= 2:
+                prev_bar = bars[-2]
+        else:
+            prev_bar = bars[-1]
+        if prev_bar and prev_bar.high > 0 and prev_bar.low > 0 and prev_bar.close > 0:
+            p = (prev_bar.high + prev_bar.low + prev_bar.close) / 3.0
+            s1 = 2.0 * p - prev_bar.high
+            r1 = 2.0 * p - prev_bar.low
+            out["pivot_p"] = round(p, 3)
+            out["pivot_s1"] = round(s1, 3)
+            out["pivot_r1"] = round(r1, 3)
+            out["prev_high"] = round(prev_bar.high, 3)
+            out["prev_low"] = round(prev_bar.low, 3)
+
+    for attr, key in (
+        ("day_open", "intraday_open"),
+        ("day_high", "intraday_high"),
+        ("day_low", "intraday_low"),
+        ("prev_close", "intraday_prev_close"),
+        ("vwap", "intraday_vwap"),
+        ("date", "intraday_date"),
+    ):
+        val = getattr(quote, attr, None)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def evaluate_intraday_t(
+    *,
+    market: str,
+    last_price: float | None,
+    change_pct: float | None = None,
+    snap: dict | None = None,
+    has_position: bool = False,
+    shares: float = 0.0,
+    now_dt=None,
+) -> dict | None:
+    """Evaluate intraday T+0 trading suitability, dynamic VWAP/Pivot levels, and live buy/sell timing.
+
+    Applies only to exchange-traded stocks/ETFs (``cn``, ``hk``, ``us``); returns ``None`` for funds/fx/commodities.
+    """
+    mkt = str(market or "").lower()
+    if mkt not in ("cn", "hk", "us"):
+        return None
+    if last_price is None or float(last_price) <= 0:
+        return None
+
+    cur_px = float(last_price)
+    snap = snap or {}
+    atr_pct = snap.get("atr_pct")
+    trend = snap.get("trend")
+    vwap = snap.get("intraday_vwap")
+    day_open = snap.get("intraday_open")
+    prev_close = snap.get("intraday_prev_close")
+    pivot_p = snap.get("pivot_p")
+    pivot_s1 = snap.get("pivot_s1")
+    pivot_r1 = snap.get("pivot_r1")
+
+    if vwap and float(vwap) > 0:
+        anchor = float(vwap)
+        anchor_source = "分时均价"
+    elif day_open and float(day_open) > 0:
+        anchor = float(day_open)
+        anchor_source = "今开"
+    elif prev_close and float(prev_close) > 0:
+        anchor = float(prev_close)
+        anchor_source = "昨收"
+    elif pivot_p and float(pivot_p) > 0:
+        anchor = float(pivot_p)
+        anchor_source = "枢轴价"
+    else:
+        return None
+
+    # Dynamic T band based on 20-day ATR% (clamped to 1.5%..3.5%)
+    if atr_pct is not None and float(atr_pct) > 0:
+        atr_f = float(atr_pct)
+        band_pct = round(max(1.5, min(3.5, atr_f * 0.6)), 2)
+    else:
+        atr_f = None
+        band_pct = 1.8
+
+    t_buy_price = round(anchor * (1.0 - band_pct / 100.0), 3)
+    t_sell_price = round(anchor * (1.0 + band_pct / 100.0), 3)
+    vwap_dev_pct = round((cur_px / anchor - 1.0) * 100.0, 2)
+
+    # 1. Suitability gate
+    if atr_f is not None and atr_f < 1.5:
+        suitability = "low_vol"
+        suitability_label = f"低波动不宜做T（ATR {atr_f:.1f}%）"
+    elif mkt == "cn" and has_position and float(shares or 0) < 200:
+        suitability = "small_pos"
+        suitability_label = "底仓不足200股不宜做T"
+    elif trend == "空头":
+        suitability = "reverse_only"
+        suitability_label = "空头仅宜反T"
+    else:
+        suitability = "good"
+        suitability_label = "适合做T"
+
+    # A-share late-session positive-T guard (after 14:30 CST, buying cannot be sold same day due to T+1)
+    late_buy_blocked = False
+    if mkt == "cn" and now_dt is not None:
+        hhmm = now_dt.hour * 100 + now_dt.minute
+        if 1430 <= hhmm <= 1505:
+            late_buy_blocked = True
+
+    hit_buy_zone = (vwap_dev_pct <= -band_pct) or (
+        pivot_s1 is not None and cur_px <= float(pivot_s1) and vwap_dev_pct <= -1.0
+    )
+    hit_sell_zone = (vwap_dev_pct >= band_pct) or (
+        pivot_r1 is not None and cur_px >= float(pivot_r1) and vwap_dev_pct >= 1.0
+    )
+
+    push_rule: str | None = None
+    if suitability in ("low_vol", "small_pos"):
+        signal = "unsuitable"
+        tone = "neutral"
+        label = f"⏸️ {suitability_label}"
+        reason = (
+            f"日均振幅仅 {atr_f:.1f}%（<1.5%），扣税费滑点后做 T 性价比低"
+            if suitability == "low_vol" and atr_f is not None
+            else "A 股 T+1 做 T 至少需要 200 股底仓，当前份数不足"
+        )
+    elif hit_buy_zone:
+        if trend == "空头":
+            signal = "avoid_knife"
+            tone = "warn"
+            label = "⚠️ 急跌偏离均价但属空头：慎做正T"
+            reason = f"现价 {cur_px} 低于{anchor_source} {anchor}（{vwap_dev_pct:+.2f}%），但趋势偏空，防接飞刀，仅等急拉做反T"
+        elif late_buy_blocked:
+            signal = "late_skip"
+            tone = "neutral"
+            label = "⏰ 尾盘低位：14:30后慎做A股正T"
+            reason = f"现价 {cur_px} 已入低吸区 ≤{t_buy_price}，但临近收盘 T+1 当日无法卖出，避免被动加仓"
+        else:
+            signal = "t_buy"
+            tone = "good"
+            label = "🟢 正T低吸时机"
+            push_rule = "intraday_t_buy"
+            s1_txt = f" · 近支撑 S1({pivot_s1})" if pivot_s1 and cur_px <= float(pivot_s1) * 1.005 else ""
+            reason = f"现价 {cur_px} 低于{anchor_source} {anchor}（{vwap_dev_pct:+.2f}%）{s1_txt}，已入低吸区 ≤{t_buy_price}，可轻仓（≤35%）正T低吸，反弹均价附近高抛"
+    elif hit_sell_zone:
+        signal = "t_sell"
+        tone = "warn"
+        label = "🟠 反T高抛时机"
+        push_rule = "intraday_t_sell"
+        r1_txt = f" · 近压力 R1({pivot_r1})" if pivot_r1 and cur_px >= float(pivot_r1) * 0.995 else ""
+        reason = f"现价 {cur_px} 高于{anchor_source} {anchor}（{vwap_dev_pct:+.2f}%）{r1_txt}，已入高抛区 ≥{t_sell_price}，可先高抛部分底仓，回落均价附近接回"
+    else:
+        signal = "wait"
+        tone = "neutral"
+        label = f"⚡ {suitability_label}"
+        reason = f"{anchor_source} {anchor}（偏离 {vwap_dev_pct:+.2f}%）· 低吸 ≤{t_buy_price} / 高抛 ≥{t_sell_price}"
+
+    return {
+        "market": mkt,
+        "suitability": suitability,
+        "suitability_label": suitability_label,
+        "signal": signal,
+        "label": label,
+        "tone": tone,
+        "reason": reason,
+        "push_rule": push_rule,
+        "anchor_source": anchor_source,
+        "anchor_price": round(anchor, 3),
+        "vwap_dev_pct": vwap_dev_pct,
+        "band_pct": band_pct,
+        "t_buy_price": t_buy_price,
+        "t_sell_price": t_sell_price,
+        "pivot_s1": pivot_s1,
+        "pivot_r1": pivot_r1,
+        "atr_pct": atr_f,
+    }

@@ -58,6 +58,14 @@ def merge_live_bar(bars: list[Bar], quote: Quote | None) -> list[Bar]:
     if date < last.date:
         return bars
     if date == last.date:
-        merged = Bar(last.date, last.open, max(last.high, price), min(last.low, price), price, last.volume)
+        hi = max(last.high, price, float(quote.day_high or 0.0))
+        lo_candidates = [x for x in (last.low, price, quote.day_low) if x and x > 0]
+        lo = min(lo_candidates) if lo_candidates else min(last.low, price)
+        op = float(quote.day_open) if (quote.day_open and quote.day_open > 0) else last.open
+        merged = Bar(last.date, op, hi, lo, price, last.volume)
         return bars[:-1] + [merged]
-    return bars + [Bar(date, price, price, price, price, 0.0)]
+    op = float(quote.day_open) if (quote.day_open and quote.day_open > 0) else price
+    hi = max(price, op, float(quote.day_high or 0.0))
+    lo_candidates = [x for x in (price, op, quote.day_low) if x and x > 0]
+    lo = min(lo_candidates) if lo_candidates else price
+    return bars + [Bar(date, op, hi, lo, price, 0.0)]

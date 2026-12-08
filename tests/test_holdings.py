@@ -13,6 +13,7 @@ from market_radar.recommend import (
     advise_holding_action,
     advise_watchlist_action,
     diagnose_losing_holding,
+    evaluate_intraday_t,
     simulate_averaging_down,
 )
 from market_radar.store import Store
@@ -744,3 +745,90 @@ def test_merge_multiple_simultaneous_alerts_into_single_push(tmp_path: Path):
         r2 = client.post("/api/refresh")
         assert r2.status_code == 200
         assert len(sent_pushes) == 0
+
+
+def test_intraday_t_radar_rules_and_alerts(tmp_path: Path):
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+
+    cst = _tz(_td(hours=8))
+    morning_dt = _dt(2026, 12, 8, 10, 15, tzinfo=cst)
+    late_dt = _dt(2026, 12, 8, 14, 40, tzinfo=cst)
+
+    # 1. Mutual funds -> always None
+    assert evaluate_intraday_t(market="fund", last_price=1.2, snap={"intraday_vwap": 1.25}) is None
+
+    # 2. Low-volatility stock (ATR < 1.5%) -> unsuitable
+    r_low_vol = evaluate_intraday_t(
+        market="cn",
+        last_price=9.70,
+        snap={"atr_pct": 1.1, "trend": "震荡", "intraday_vwap": 10.00},
+        has_position=True,
+        shares=500,
+        now_dt=morning_dt,
+    )
+    assert r_low_vol["suitability"] == "low_vol"
+    assert r_low_vol["signal"] == "unsuitable"
+    assert r_low_vol["push_rule"] is None
+
+    # 3. Good volatility (ATR 3.0% -> band 1.8%), dip to 9.78 (-2.2% vs VWAP 10.00) -> t_buy in morning
+    snap_ok = {"atr_pct": 3.0, "trend": "震荡", "intraday_vwap": 10.00, "pivot_s1": 9.80, "pivot_r1": 10.20}
+    r_buy = evaluate_intraday_t(
+        market="cn", last_price=9.78, snap=snap_ok, has_position=True, shares=500, now_dt=morning_dt
+    )
+    assert r_buy["signal"] == "t_buy"
+    assert r_buy["push_rule"] == "intraday_t_buy"
+    assert r_buy["t_buy_price"] == 9.82
+    assert r_buy["t_sell_price"] == 10.18
+
+    # 4. Same dip after 14:30 CST for A-share -> late_skip (no positive-T buy push)
+    r_late = evaluate_intraday_t(
+        market="cn", last_price=9.78, snap=snap_ok, has_position=True, shares=500, now_dt=late_dt
+    )
+    assert r_late["signal"] == "late_skip"
+    assert r_late["push_rule"] is None
+
+    # 5. Bearish trend -> dip is avoid_knife, spike is t_sell (reverse T)
+    snap_bear = {**snap_ok, "trend": "空头"}
+    r_knife = evaluate_intraday_t(
+        market="cn", last_price=9.75, snap=snap_bear, has_position=True, shares=500, now_dt=morning_dt
+    )
+    assert r_knife["suitability"] == "reverse_only"
+    assert r_knife["signal"] == "avoid_knife"
+    assert r_knife["push_rule"] is None
+
+    r_sell = evaluate_intraday_t(
+        market="cn", last_price=10.25, snap=snap_bear, has_position=True, shares=500, now_dt=morning_dt
+    )
+    assert r_sell["signal"] == "t_sell"
+    assert r_sell["push_rule"] == "intraday_t_sell"
+
+    # 6. End-to-end API + holding refresh triggers "日内做T" alert
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(
+            symbol,
+            market,
+            "宁德时代",
+            price=206.0,
+            change_pct=3.0,
+            currency="CNY",
+            date="2026-12-08",
+            day_open=200.0,
+            day_high=207.0,
+            day_low=199.0,
+            prev_close=200.0,
+            vwap=200.5,
+        )
+
+    cfg = Config(data_dir=tmp_path / "data_t", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        client.post(
+            "/api/holdings",
+            json={"symbol": "300750", "market": "cn", "name": "宁德时代", "shares": 500, "avg_cost": 202.0},
+        )
+        st = client.get("/api/state").json()
+        it = st["holdings"][0]["intraday_t"]
+        assert it is not None
+        assert it["signal"] == "t_sell"
+        assert it["anchor_source"] == "分时均价"
+        assert any(e["kind"] == "日内做T" for e in st["history"])
