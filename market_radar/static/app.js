@@ -3669,7 +3669,7 @@ async function openHoldingTModal(h) {
   $("htr-direction").value = "reverse";
   const defShares = h.market === "cn" && h.shares >= 200 ? Math.max(100, Math.floor((h.shares * 0.4) / 100) * 100) : Math.max(1, Math.round(h.shares * 0.4));
   $("htr-shares").value = defShares;
-  $("htr-shares").step = h.market === "cn" ? "100" : "any";
+  $("htr-shares").step = "any";
   $("htr-date").value = new Date().toISOString().slice(0, 10);
   const refPx = Number(h.last_price ?? h.avg_cost ?? 0);
   const bandPct = Number(h.intraday_t?.band_pct ?? 1.8) / 100;
