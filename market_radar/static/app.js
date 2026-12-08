@@ -3365,6 +3365,48 @@ $("auto-refresh-select")?.addEventListener("change", (e) => {
 
 let activeTHolding = null;
 
+function _isCnEtf(symbol) {
+  const code = String(symbol || "").replace(/^(SH|SZ)/i, "").split(".")[0];
+  return /^(51|56|58|15|16)/.test(code);
+}
+
+function estimateTTradeFee(holding, shares, buyPx, sellPx) {
+  const qty = Number(shares || 0);
+  const bPx = Number(buyPx || 0);
+  const sPx = Number(sellPx || 0);
+  if (qty <= 0 || bPx <= 0 || sPx <= 0) return { total: 0, detail: "" };
+  const buyAmt = qty * bPx;
+  const sellAmt = qty * sPx;
+  const mkt = String(holding?.market || "cn").toLowerCase();
+
+  if (mkt === "cn") {
+    if (_isCnEtf(holding?.symbol)) {
+      // 场内 ETF：免印花税与过户费，按双边佣金万1（单边最低5元）估算
+      const commBuy = Math.max(5, buyAmt * 0.0001);
+      const commSell = Math.max(5, sellAmt * 0.0001);
+      const total = Number((commBuy + commSell).toFixed(2));
+      return { total, detail: "ETF免印花税，按双边佣金估算" };
+    }
+    // A股：双边佣金万2.5(单边最低5元) + 卖出印花税0.05% + 双边过户费0.001%
+    const commBuy = Math.max(5, buyAmt * 0.00025);
+    const commSell = Math.max(5, sellAmt * 0.00025);
+    const stamp = sellAmt * 0.0005;
+    const transfer = (buyAmt + sellAmt) * 0.00001;
+    const total = Number((commBuy + commSell + stamp + transfer).toFixed(2));
+    return { total, detail: `佣金¥${(commBuy + commSell).toFixed(2)} + 印花税¥${stamp.toFixed(2)} + 过户¥${transfer.toFixed(2)}` };
+  }
+  if (mkt === "hk") {
+    // 港股：双边印花税0.1% + 交易费/佣金约0.04%
+    const total = Number(((buyAmt + sellAmt) * 0.0014).toFixed(2));
+    return { total, detail: "港股双边印花税+佣金估算" };
+  }
+  if (mkt === "us") {
+    const total = Number(Math.max(2, (buyAmt + sellAmt) * 0.0002).toFixed(2));
+    return { total, detail: "美股双边平台/监管费估算" };
+  }
+  return { total: 0, detail: "" };
+}
+
 function _syncTModeUI() {
   const isOpen = $("htr-mode")?.value === "open";
   const isRev = $("htr-direction")?.value === "reverse";
@@ -3399,13 +3441,20 @@ function _updateTPreview() {
   }
   const bPx = Number($("htr-buy-price").value || 0);
   const sPx = Number($("htr-sell-price").value || 0);
-  const fee = Math.max(0, Number($("htr-fee").value || 0));
+  let feeDetail = "";
   if (qty > 0 && bPx > 0 && sPx > 0) {
+    const estFee = estimateTTradeFee(activeTHolding, qty, bPx, sPx);
+    feeDetail = estFee.detail;
+    if ($("htr-fee") && $("htr-fee").dataset.manual !== "1") {
+      $("htr-fee").value = String(estFee.total);
+    }
+    const fee = Math.max(0, Number($("htr-fee").value || 0));
     const net = (sPx - bPx) * qty - fee;
     const totalSh = Number(activeTHolding.shares || 0);
     const drop = totalSh > 0 ? net / totalSh : 0;
     const newAvg = Math.max(0.0001, Number(activeTHolding.avg_cost || 0) - drop);
-    pv.textContent = `预计净收益 ${net >= 0 ? "+" : ""}¥${net.toFixed(2)} · 每股降本 ${drop >= 0 ? "" : "+"}${drop.toFixed(4)} · 摊薄后新均价 ${newAvg.toFixed(4)}`;
+    const fNote = feeDetail && $("htr-fee").dataset.manual !== "1" ? `（自动算费：${feeDetail}）` : "";
+    pv.textContent = `预计净收益 ${net >= 0 ? "+" : ""}¥${net.toFixed(2)} · 每股降本 ${drop >= 0 ? "" : "+"}${drop.toFixed(4)} · 摊薄后新均价 ${newAvg.toFixed(4)}${fNote}`;
   } else {
     pv.textContent = "";
   }
@@ -3427,6 +3476,7 @@ async function openHoldingTModal(h) {
   $("htr-target-price").value = refPx ? (refPx * (1 - bandPct)).toFixed(3) : "";
   $("htr-buy-price").value = h.intraday_t?.t_buy_price ?? (refPx || "");
   $("htr-sell-price").value = h.intraday_t?.t_sell_price ?? (refPx || "");
+  $("htr-fee").dataset.manual = "0";
   $("htr-fee").value = "0";
   $("htr-note").value = "";
 
@@ -3473,9 +3523,19 @@ async function openHoldingTModal(h) {
       feeInput.type = "number";
       feeInput.step = "0.01";
       feeInput.min = "0";
-      feeInput.style.width = "90px";
-      feeInput.placeholder = "费用";
-      feeInput.value = "0";
+      feeInput.style.width = "95px";
+      feeInput.placeholder = "自动算费";
+      feeInput.title = "已按交易规则自动估算佣金+印花税，可手动修改";
+      const _syncCloseFee = () => {
+        if (feeInput.dataset.manual === "1") return;
+        const cPx = Number(pxInput.value || 0);
+        const bPx = ot.direction === "reverse" ? cPx : ot.entry_price;
+        const sPx = ot.direction === "reverse" ? ot.entry_price : cPx;
+        feeInput.value = String(estimateTTradeFee(h, ot.shares, bPx, sPx).total);
+      };
+      _syncCloseFee();
+      pxInput.addEventListener("input", _syncCloseFee);
+      feeInput.addEventListener("input", () => { feeInput.dataset.manual = "1"; });
 
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
@@ -3584,9 +3644,13 @@ $("htr-direction")?.addEventListener("change", () => {
   }
   _syncTModeUI();
 });
-for (const id of ["htr-shares", "htr-entry-price", "htr-target-price", "htr-buy-price", "htr-sell-price", "htr-fee"]) {
+for (const id of ["htr-shares", "htr-entry-price", "htr-target-price", "htr-buy-price", "htr-sell-price"]) {
   $(id)?.addEventListener("input", _updateTPreview);
 }
+$("htr-fee")?.addEventListener("input", () => {
+  $("htr-fee").dataset.manual = "1";
+  _updateTPreview();
+});
 
 $("holding-t-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
