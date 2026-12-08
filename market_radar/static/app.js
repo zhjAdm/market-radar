@@ -2339,6 +2339,22 @@ function renderHoldings() {
     posInfo.textContent = `成本 ${h.avg_cost} × ${h.shares} 份 · ${mvTxt}${beTxt}`;
     card.appendChild(posInfo);
 
+    // Inline mini trend sparkline (click to open full live intraday/NAV chart)
+    if (h.sparkline && h.sparkline.length >= 2) {
+      const spWrap = renderSparklineSvg(h.sparkline, h.avg_cost, (h.pnl_pct ?? 0) >= 0);
+      spWrap.title = "点击查看实时分时 / 走势大图";
+      spWrap.addEventListener("click", () =>
+        openLiveChartModal({
+          symbol: h.symbol,
+          market: h.market,
+          name: h.name || h.symbol,
+          avgCost: h.avg_cost,
+          intradayT: h.intraday_t,
+        }),
+      );
+      card.appendChild(spWrap);
+    }
+
     // Band 3: Single unified action banner (no duplicated text)
     if (h.action_advice && h.action_advice.label) {
       const advBox = document.createElement("div");
@@ -3254,6 +3270,18 @@ function renderLiveBoard() {
         ? it.label
         : `${it.label} (${it.t_buy_price}/${it.t_sell_price})`)
       : (r.market === "fund" ? "场外基金" : "—");
+    const chartBtn = document.createElement("button");
+    chartBtn.type = "button";
+    chartBtn.className = "btn sm";
+    chartBtn.textContent = "走势图";
+    chartBtn.addEventListener("click", () =>
+      openLiveChartModal({
+        symbol: r.symbol,
+        market: r.market,
+        name: r.name,
+        intradayT: r.intraday_t,
+      }),
+    );
     return [
       `${r.name} (${r.symbol})`,
       r.source,
@@ -3265,11 +3293,12 @@ function renderLiveBoard() {
       amp,
       tTxt,
       r.last_updated ? fmtTime(r.last_updated) : "未更新",
+      chartBtn,
     ];
   });
   wrap.appendChild(
     makeTable(
-      ["标的", "来源", "最新价", "涨跌%", "今开", "最高 / 最低", "分时均价", "振幅", "做T信号 (低吸/高抛)", "更新时间"],
+      ["标的", "来源", "最新价", "涨跌%", "今开", "最高 / 最低", "分时均价", "振幅", "做T信号 (低吸/高抛)", "更新时间", "图表"],
       rows,
     ),
   );
@@ -3321,6 +3350,17 @@ $("live-lookup-form")?.addEventListener("submit", async (e) => {
       tStrip.style.marginTop = "8px";
       box.appendChild(tStrip);
     }
+    try {
+      const ch = await api(`/api/intraday-chart?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}`);
+      const svgEl = renderFullChartSvg(ch, {
+        tBuy: it?.t_buy_price,
+        tSell: it?.t_sell_price,
+      });
+      if (svgEl) {
+        svgEl.style.marginTop = "10px";
+        box.appendChild(svgEl);
+      }
+    } catch {}
   } catch (err) {
     toast(err.message, true);
   } finally {
@@ -3359,6 +3399,167 @@ $("auto-refresh-select")?.addEventListener("change", (e) => {
   const sec = Number(e.target.value || 0);
   _applyAutoRefresh(sec);
   toast(sec > 0 ? `已开启每 ${sec} 秒自动刷新实时行情` : "已关闭自动刷新");
+});
+
+// ==================== 实时分时 / 走势 SVG 图表 ====================
+
+function renderSparklineSvg(points, avgCost, isUp) {
+  const wrap = document.createElement("div");
+  wrap.style.cursor = "pointer";
+  wrap.style.margin = "4px 0 6px";
+  const W = 260, H = 44, padX = 2, padY = 4;
+  const nums = points.map(Number).filter((v) => Number.isFinite(v) && v > 0);
+  if (nums.length < 2) return wrap;
+  const refVals = [...nums];
+  if (avgCost && Number(avgCost) > 0) refVals.push(Number(avgCost));
+  let minV = Math.min(...refVals);
+  let maxV = Math.max(...refVals);
+  if (maxV - minV < 1e-6) { minV *= 0.99; maxV *= 1.01; }
+  const xAt = (i) => padX + (i / (nums.length - 1)) * (W - padX * 2);
+  const yAt = (v) => padY + (1 - (v - minV) / (maxV - minV)) * (H - padY * 2);
+
+  const stroke = isUp ? "#dc2626" : "#16a34a";
+  const fill = isUp ? "rgba(220,38,38,0.10)" : "rgba(22,163,74,0.10)";
+  const linePts = nums.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(" ");
+  const areaPts = `${xAt(0).toFixed(1)},${H} ${linePts} ${xAt(nums.length - 1).toFixed(1)},${H}`;
+  let costLine = "";
+  if (avgCost && Number(avgCost) > 0) {
+    const cy = yAt(Number(avgCost)).toFixed(1);
+    costLine = `<line x1="0" y1="${cy}" x2="${W}" y2="${cy}" stroke="#2563eb" stroke-width="1" stroke-dasharray="3,3" opacity="0.75"/>`;
+  }
+  const lastX = xAt(nums.length - 1).toFixed(1);
+  const lastY = yAt(nums[nums.length - 1]).toFixed(1);
+  wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:44px;display:block;border-radius:6px;background:rgba(148,163,184,0.06);">
+    <polygon points="${areaPts}" fill="${fill}"/>
+    ${costLine}
+    <polyline points="${linePts}" fill="none" stroke="${stroke}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${lastX}" cy="${lastY}" r="2.6" fill="${stroke}"/>
+  </svg>`;
+  return wrap;
+}
+
+function renderFullChartSvg(series, opts = {}) {
+  const pts = (series && series.points) || [];
+  const wrap = document.createElement("div");
+  if (!pts.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "暂无可绘制的分时或走势数据";
+    wrap.appendChild(p);
+    return wrap;
+  }
+  const W = 640, H = 230, padL = 10, padR = 58, padT = 16, padB = 24;
+  const prices = pts.map((x) => Number(x.p));
+  const vwaps = pts.map((x) => (x.v != null ? Number(x.v) : null));
+  const allVals = [...prices];
+  for (const v of vwaps) if (v != null) allVals.push(v);
+  if (series.prev_close) allVals.push(Number(series.prev_close));
+  if (opts.avgCost) allVals.push(Number(opts.avgCost));
+  if (opts.tBuy) allVals.push(Number(opts.tBuy));
+  if (opts.tSell) allVals.push(Number(opts.tSell));
+
+  let minV = Math.min(...allVals);
+  let maxV = Math.max(...allVals);
+  if (maxV - minV < 1e-6) { minV *= 0.99; maxV *= 1.01; }
+  const margin = (maxV - minV) * 0.08;
+  minV -= margin;
+  maxV += margin;
+
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const xAt = (i) => padL + (pts.length > 1 ? (i / (pts.length - 1)) * plotW : plotW / 2);
+  const yAt = (v) => padT + (1 - (v - minV) / (maxV - minV)) * plotH;
+
+  const lastPx = prices[prices.length - 1];
+  const basePx = series.prev_close ? Number(series.prev_close) : prices[0];
+  const isUp = lastPx >= basePx;
+  const stroke = isUp ? "#dc2626" : "#16a34a";
+  const fill = isUp ? "rgba(220,38,38,0.10)" : "rgba(22,163,74,0.10)";
+
+  const linePts = prices.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(" ");
+  const areaPts = `${xAt(0).toFixed(1)},${padT + plotH} ${linePts} ${xAt(prices.length - 1).toFixed(1)},${padT + plotH}`;
+
+  const vwapPts = vwaps
+    .map((v, i) => (v != null ? `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}` : null))
+    .filter(Boolean)
+    .join(" ");
+
+  const refLine = (val, color, label) => {
+    if (!val || Number(val) <= 0) return "";
+    const y = yAt(Number(val)).toFixed(1);
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${color}" stroke-width="1" stroke-dasharray="4,3" opacity="0.85"/>
+      <text x="${W - padR + 4}" y="${Number(y) + 3}" fill="${color}" font-size="10">${label} ${Number(val).toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}</text>`;
+  };
+
+  const gridYs = [0, 0.5, 1].map((r) => {
+    const val = maxV - r * (maxV - minV);
+    const y = (padT + r * plotH).toFixed(1);
+    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#e5e7eb" stroke-width="1"/>
+      <text x="${W - padR + 4}" y="${Number(y) + 3}" fill="#64748b" font-size="10">${val.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}</text>`;
+  }).join("");
+
+  const midIdx = Math.floor(pts.length / 2);
+  const timeTicks = [
+    [0, pts[0].t, "start"],
+    [midIdx, pts[midIdx].t, "middle"],
+    [pts.length - 1, pts[pts.length - 1].t, "end"],
+  ].map(([i, txt, anchor]) =>
+    `<text x="${xAt(i).toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" fill="#64748b" font-size="10">${txt}</text>`,
+  ).join("");
+
+  const legend = document.createElement("div");
+  legend.style.cssText = "display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:#475569;margin-bottom:6px;";
+  const modeLbl = series.mode === "intraday" ? `今日分时 (${series.date || ""})` : `近 ${pts.length} 日走势`;
+  legend.innerHTML = `<span><b>${modeLbl}</b></span>
+    <span style="color:${stroke}">━ 价格 ${lastPx}</span>
+    ${vwapPts ? '<span style="color:#f59e0b">━ 分时均价(VWAP)</span>' : ""}
+    ${opts.avgCost ? `<span style="color:#2563eb">┄ 成本 ${opts.avgCost}</span>` : ""}
+    ${opts.tBuy ? `<span style="color:#16a34a">┄ 低吸 ${opts.tBuy}</span>` : ""}
+    ${opts.tSell ? `<span style="color:#ea580c">┄ 高抛 ${opts.tSell}</span>` : ""}`;
+
+  const svgBox = document.createElement("div");
+  svgBox.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:230px;display:block;border:1px solid var(--border);border-radius:10px;background:#fff;">
+    ${gridYs}
+    <polygon points="${areaPts}" fill="${fill}"/>
+    ${refLine(series.prev_close, "#94a3b8", "昨收")}
+    ${refLine(opts.avgCost, "#2563eb", "成本")}
+    ${refLine(opts.tBuy, "#16a34a", "低吸")}
+    ${refLine(opts.tSell, "#ea580c", "高抛")}
+    ${vwapPts ? `<polyline points="${vwapPts}" fill="none" stroke="#f59e0b" stroke-width="1.4"/>` : ""}
+    <polyline points="${linePts}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    ${timeTicks}
+  </svg>`;
+  wrap.append(legend, svgBox);
+  return wrap;
+}
+
+let activeLiveChartParams = null;
+
+async function openLiveChartModal(params) {
+  activeLiveChartParams = params;
+  $("lc-title").textContent = `${params.name || params.symbol} (${params.symbol}) · 实时走势图`;
+  $("lc-meta").textContent = "正在加载实时分时 / 走势数据…";
+  $("lc-chart-wrap").replaceChildren();
+  $("live-chart-modal").showModal();
+  try {
+    const ch = await api(`/api/intraday-chart?symbol=${encodeURIComponent(params.symbol)}&market=${encodeURIComponent(params.market)}`);
+    const last = (ch.points || [])[ch.points.length - 1];
+    const modeDesc = ch.mode === "intraday" ? `今日分时 · 共 ${ch.points.length} 分钟点` : `近 ${ch.points.length} 个交易日收盘走势`;
+    $("lc-meta").textContent = `${modeDesc}${last ? ` · 最新 ${last.p} (${last.t})` : ""}${ch.prev_close ? ` · 昨收 ${ch.prev_close}` : ""}`;
+    const svgEl = renderFullChartSvg(ch, {
+      avgCost: params.avgCost,
+      tBuy: params.intradayT?.t_buy_price,
+      tSell: params.intradayT?.t_sell_price,
+    });
+    $("lc-chart-wrap").replaceChildren(svgEl);
+  } catch (err) {
+    $("lc-meta").textContent = `加载失败：${err.message}`;
+  }
+}
+
+$("btn-close-lc")?.addEventListener("click", () => $("live-chart-modal").close());
+$("btn-lc-refresh")?.addEventListener("click", () => {
+  if (activeLiveChartParams) openLiveChartModal(activeLiveChartParams);
 });
 
 // ==================== 做 T 记录与自动降本 ====================

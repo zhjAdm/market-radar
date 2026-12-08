@@ -998,3 +998,21 @@ def test_open_half_t_trade_target_alert_and_close(tmp_path: Path):
         assert rc.json()["holding"]["avg_cost"] == 12.324
         assert rc.json()["holding"]["open_t_status"] == []
         assert rc.json()["holding"]["t_summary"]["count"] == 1
+
+        # 4. Seed bars and verify holding sparkline & /api/intraday-chart daily fallback
+        app.state.store.upsert_bars(
+            "601939",
+            "cn",
+            [
+                Bar("2026-12-04", 12.0, 12.2, 11.9, 12.1, 1000),
+                Bar("2026-12-05", 12.1, 12.4, 12.0, 12.3, 1200),
+                Bar("2026-12-08", 12.3, 12.5, 11.9, 11.95, 1500),
+            ],
+        )
+        st2 = client.get("/api/state").json()
+        assert len(st2["holdings"][0]["sparkline"]) >= 3
+
+        r_ch = client.get("/api/intraday-chart?symbol=601939&market=cn")
+        assert r_ch.status_code == 200
+        assert r_ch.json()["ok"] is True
+        assert len(r_ch.json()["points"]) >= 3

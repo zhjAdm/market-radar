@@ -1034,6 +1034,20 @@
     </form>
   </dialog>
 
+  <dialog id="live-chart-modal" class="modal wide">
+    <div class="form-stack">
+      <div class="section-head">
+        <h2 id="lc-title">实时分时 / 走势图</h2>
+        <div class="top-actions">
+          <button id="btn-lc-refresh" type="button" class="btn sm">刷新图表</button>
+          <button id="btn-close-lc" type="button" class="btn ghost">关闭</button>
+        </div>
+      </div>
+      <div id="lc-meta" class="muted" style="font-size: 13px;"></div>
+      <div id="lc-chart-wrap" style="min-height: 240px;"></div>
+    </div>
+  </dialog>
+
   <script src="/static/app.js?v=27"></script>
 </body>
 </html>

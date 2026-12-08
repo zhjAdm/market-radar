@@ -487,6 +487,75 @@ async def fetch_tencent_bars(client: httpx.AsyncClient, symbol: str, market: str
     return [by_date[d] for d in sorted(by_date)]
 
 
+async def fetch_intraday_series(client: httpx.AsyncClient, symbol: str, market: str) -> dict:
+    """Fetch today's 1-minute intraday series (price + running VWAP) via Tencent Finance for CN/HK/US."""
+    mkt = str(market or "cn").lower()
+    if mkt not in ("cn", "hk", "us"):
+        return {"mode": "intraday", "date": None, "prev_close": None, "points": []}
+    tsym = to_tencent_symbol(symbol, mkt)
+    q_sym = tsym
+    if mkt == "us" and "." not in symbol:
+        parts = await _tencent_quote_parts(client, tsym)
+        if len(parts) > 2 and parts[2]:
+            q_sym = f"us{parts[2]}"
+
+    resp = await client.get(
+        "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+        params={"code": q_sym},
+        headers={"User-Agent": USER_AGENT},
+    )
+    resp.raise_for_status()
+    node = ((resp.json() or {}).get("data") or {}).get(q_sym) or {}
+    data_obj = node.get("data") or {}
+    raw_lines = data_obj.get("data") or []
+    trade_date = _parse_tencent_date(str(data_obj.get("date") or ""))
+
+    prev_close = None
+    qt_arr = (node.get("qt") or {}).get(q_sym)
+    if isinstance(qt_arr, list) and len(qt_arr) > 4:
+        try:
+            v = float(qt_arr[4])
+            if v > 0:
+                prev_close = round(v, 3)
+        except (TypeError, ValueError):
+            pass
+
+    points: list[dict] = []
+    sum_px = 0.0
+    for line in raw_lines:
+        parts = str(line).strip().split()
+        if len(parts) < 2:
+            continue
+        hhmm = parts[0]
+        t_str = f"{hhmm[:2]}:{hhmm[2:4]}" if len(hhmm) >= 4 else hhmm
+        try:
+            px = float(parts[1])
+            if px <= 0:
+                continue
+        except ValueError:
+            continue
+        sum_px += px
+        vwap_val = None
+        if mkt == "cn" and len(parts) >= 4:
+            try:
+                cum_vol = float(parts[2])
+                cum_amt = float(parts[3])
+                if cum_vol > 0 and cum_amt > 0:
+                    vwap_val = round(cum_amt / (cum_vol * 100.0), 3)
+            except ValueError:
+                pass
+        if vwap_val is None:
+            vwap_val = round(sum_px / (len(points) + 1), 3)
+        points.append({"t": t_str, "p": round(px, 3), "v": vwap_val})
+
+    return {
+        "mode": "intraday",
+        "date": trade_date,
+        "prev_close": prev_close,
+        "points": points,
+    }
+
+
 # --- Off-exchange public funds (Tiantian / EastMoney) ---
 
 FUND_HEADERS = {"User-Agent": USER_AGENT, "Referer": "https://fundf10.eastmoney.com/"}

@@ -19,7 +19,14 @@ from .backtest import run_backtest
 from .config import Config
 from .engine import RadarEngine, market_status
 from .holidays import fetch_online_holidays, upcoming_holidays
-from .providers import MARKETS, PRESETS, configure_cn_provider, fetch_bars, fetch_quote
+from .providers import (
+    MARKETS,
+    PRESETS,
+    configure_cn_provider,
+    fetch_bars,
+    fetch_intraday_series,
+    fetch_quote,
+)
 from .quant import (
     QuantRepository,
     SnapshotStore,
@@ -321,6 +328,13 @@ def create_app(
                 now_dt=now_dt,
             )
             h["open_t_status"] = evaluate_open_t_trades(h, now_dt=now_dt)
+            bars_sp = app.state.store.load_bars(h["symbol"], h["market"], limit=24)
+            pts = [round(float(b.close), 4) for b in bars_sp if b.close and b.close > 0]
+            if h.get("last_price") and float(h["last_price"]) > 0:
+                lp = round(float(h["last_price"]), 4)
+                if not pts or abs(pts[-1] - lp) > 1e-6:
+                    pts.append(lp)
+            h["sparkline"] = pts[-24:]
         return holdings
 
     def _holiday_view(store: Store, engine: RadarEngine, settings: dict) -> dict:
@@ -708,6 +722,42 @@ def create_app(
             },
             "intraday_t": it_res,
         }
+
+    @app.get("/api/intraday-chart")
+    async def get_intraday_chart(symbol: str, market: str = "cn", request: Request = None):
+        require_auth(request)
+        sym = str(symbol or "").strip().upper()
+        mkt = str(market or "cn").strip().lower()
+        if not sym:
+            raise HTTPException(400, "请输入标的代码")
+        if mkt not in MARKETS:
+            raise HTTPException(400, f"不支持的市场类型: {mkt}")
+
+        series = {"mode": "intraday", "date": None, "prev_close": None, "points": []}
+        if mkt in ("cn", "hk", "us"):
+            try:
+                series = await fetch_intraday_series(app.state.engine.client, sym, mkt)
+            except Exception:
+                series = {"mode": "intraday", "date": None, "prev_close": None, "points": []}
+
+        # Fallback to recent 30 daily bars (always used for off-exchange funds, or when minute line unavailable)
+        if not series.get("points"):
+            bars = app.state.store.load_bars(sym, mkt, limit=30)
+            if not bars:
+                try:
+                    bars = await fetch_bars(app.state.engine.client, sym, mkt, days=45)
+                except Exception:
+                    bars = []
+            pts = [{"t": b.date[5:], "p": round(float(b.close), 4), "v": None} for b in bars[-30:] if b.close > 0]
+            prev_c = round(float(bars[-2].close), 4) if len(bars) >= 2 else (round(float(bars[0].close), 4) if bars else None)
+            series = {
+                "mode": "daily",
+                "date": bars[-1].date if bars else None,
+                "prev_close": prev_c,
+                "points": pts,
+            }
+
+        return {"ok": True, "symbol": sym, "market": mkt, **series}
 
     @app.post("/api/holdings/{holding_id}/convert")
     async def convert_fund_holding(holding_id: int, request: Request):
