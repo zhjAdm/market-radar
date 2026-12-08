@@ -33,7 +33,9 @@ from .recommend import (
     advise_watchlist_action,
     build_recovery_plan_state,
     diagnose_losing_holding,
+    enrich_intraday_snapshot,
     evaluate_intraday_t,
+    evaluate_open_t_trades,
     evaluate_recovery_plan,
     score_item,
     simulate_averaging_down,
@@ -318,6 +320,7 @@ def create_app(
                 shares=float(h.get("shares") or 0),
                 now_dt=now_dt,
             )
+            h["open_t_status"] = evaluate_open_t_trades(h, now_dt=now_dt)
         return holdings
 
     def _holiday_view(store: Store, engine: RadarEngine, settings: dict) -> dict:
@@ -458,6 +461,16 @@ def create_app(
         txns = app.state.store.list_holding_txns(holding_id, user_id=user["id"])
         return {"txns": txns}
 
+    @app.delete("/api/holdings/{holding_id}/txns/{txn_id}")
+    async def delete_holding_txn(holding_id: int, txn_id: int, request: Request):
+        user = require_auth(request)
+        updated = app.state.store.delete_holding_txn(holding_id, txn_id, user_id=user["id"])
+        if not updated:
+            raise HTTPException(404, "交易记录不存在")
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), updated)
+        return {"ok": True, "holding": enriched_one, "holdings": holdings, "summary": _holdings_summary(holdings)}
+
     @app.delete("/api/holdings/{holding_id}")
     async def delete_holding(holding_id: int, request: Request):
         user = require_auth(request)
@@ -546,6 +559,155 @@ def create_app(
             raise HTTPException(404, "持仓记录不存在")
         holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
         return {"ok": True, "holdings": holdings, "summary": _holdings_summary(holdings)}
+
+    @app.get("/api/holdings/{holding_id}/t-trades")
+    async def list_holding_t_trades(holding_id: int, request: Request):
+        user = require_auth(request)
+        h = app.state.store.get_holding(holding_id, user_id=user["id"])
+        if not h:
+            raise HTTPException(404, "持仓记录不存在")
+        return {"ok": True, "t_trades": app.state.store.list_t_trades(holding_id, user_id=user["id"])}
+
+    @app.post("/api/holdings/{holding_id}/t-trade")
+    async def create_holding_t_trade(holding_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            res = app.state.store.record_t_trade(
+                holding_id,
+                direction=str(body.get("direction") or "positive"),
+                shares=float(body.get("shares") or 0),
+                buy_price=float(body.get("buy_price") or 0),
+                sell_price=float(body.get("sell_price") or 0),
+                fee=float(body.get("fee") or 0),
+                trade_date=str(body.get("trade_date") or ""),
+                note=str(body.get("note") or ""),
+                user_id=user["id"],
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), res["holding"])
+        return {
+            "ok": True,
+            "t_trade": res["t_trade"],
+            "holding": enriched_one,
+            "holdings": holdings,
+            "summary": _holdings_summary(holdings),
+        }
+
+    @app.post("/api/holdings/{holding_id}/t-trade/open")
+    async def open_holding_t_trade(holding_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            res = app.state.store.open_t_trade(
+                holding_id,
+                direction=str(body.get("direction") or "reverse"),
+                shares=float(body.get("shares") or 0),
+                entry_price=float(body.get("entry_price") or 0),
+                target_price=float(body.get("target_price") or 0),
+                trade_date=str(body.get("trade_date") or ""),
+                note=str(body.get("note") or ""),
+                user_id=user["id"],
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), res["holding"])
+        return {
+            "ok": True,
+            "t_trade": res["t_trade"],
+            "holding": enriched_one,
+            "holdings": holdings,
+            "summary": _holdings_summary(holdings),
+        }
+
+    @app.post("/api/holdings/{holding_id}/t-trades/{t_id}/close")
+    async def close_holding_t_trade(holding_id: int, t_id: int, request: Request):
+        user = require_auth(request)
+        body = await request.json()
+        try:
+            res = app.state.store.close_t_trade(
+                holding_id,
+                t_id,
+                close_price=float(body.get("close_price") or 0),
+                fee=float(body.get("fee") or 0),
+                note=body.get("note"),
+                user_id=user["id"],
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), res["holding"])
+        return {
+            "ok": True,
+            "t_trade": res["t_trade"],
+            "holding": enriched_one,
+            "holdings": holdings,
+            "summary": _holdings_summary(holdings),
+        }
+
+    @app.delete("/api/holdings/{holding_id}/t-trades/{t_id}")
+    async def delete_holding_t_trade(holding_id: int, t_id: int, request: Request):
+        user = require_auth(request)
+        updated = app.state.store.delete_t_trade(holding_id, t_id, user_id=user["id"])
+        if not updated:
+            raise HTTPException(404, "做 T 记录不存在")
+        holdings = _enrich_holdings(app.state.store.list_holdings(user_id=user["id"]))
+        enriched_one = next((x for x in holdings if x["id"] == holding_id), updated)
+        return {"ok": True, "holding": enriched_one, "holdings": holdings, "summary": _holdings_summary(holdings)}
+
+    @app.get("/api/live-quote")
+    async def get_live_quote(symbol: str, market: str = "cn", request: Request = None):
+        require_auth(request)
+        sym = str(symbol or "").strip().upper()
+        mkt = str(market or "cn").strip().lower()
+        if not sym:
+            raise HTTPException(400, "请输入标的代码")
+        if mkt not in MARKETS:
+            raise HTTPException(400, f"不支持的市场类型: {mkt}")
+        try:
+            quote = await app.state.engine.fetcher(app.state.engine.client, sym, mkt)
+        except Exception as exc:
+            raise HTTPException(400, f"获取实时行情失败：{exc}") from None
+
+        bars = app.state.store.load_bars(sym, mkt, limit=60)
+        snap = enrich_intraday_snapshot({}, quote, bars)
+        now_dt = datetime.now(app.state.engine.tz)
+        it_res = evaluate_intraday_t(
+            market=mkt,
+            last_price=quote.price,
+            change_pct=quote.change_pct,
+            snap=snap,
+            has_position=False,
+            now_dt=now_dt,
+        )
+        amp_pct = None
+        if quote.day_high and quote.day_low and quote.prev_close and quote.prev_close > 0:
+            amp_pct = round((quote.day_high - quote.day_low) / quote.prev_close * 100.0, 2)
+        return {
+            "ok": True,
+            "fetched_at": time.time(),
+            "quote": {
+                "symbol": quote.symbol,
+                "market": quote.market,
+                "name": quote.name,
+                "price": quote.price,
+                "change_pct": quote.change_pct,
+                "currency": quote.currency,
+                "date": quote.date,
+                "day_open": quote.day_open,
+                "day_high": quote.day_high,
+                "day_low": quote.day_low,
+                "prev_close": quote.prev_close,
+                "vwap": quote.vwap,
+                "amplitude_pct": amp_pct,
+                "pe": quote.pe,
+                "pb": quote.pb,
+            },
+            "intraday_t": it_res,
+        }
 
     @app.post("/api/holdings/{holding_id}/convert")
     async def convert_fund_holding(holding_id: int, request: Request):

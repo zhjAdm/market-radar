@@ -28,6 +28,7 @@ from .recommend import (
     enrich_intraday_snapshot,
     evaluate_fund_metrics,
     evaluate_intraday_t,
+    evaluate_open_t_trades,
     evaluate_recovery_plan,
     format_fund_rotation_push,
     format_recommendations_push,
@@ -1213,6 +1214,25 @@ class RadarEngine:
                     f"{it_res['reason']}\n持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
                     max(120, cooldown),
                 ))
+
+            # Open half-leg T-trade target buy-back / sell-high alerts + 14:45 EOD reminder
+            for ot in evaluate_open_t_trades(updated, now_dt=now_dt):
+                if ot.get("hit"):
+                    h_alerts.append((
+                        f"t_open_hit:{ot['id']}",
+                        "做T接回" if ot["direction"] == "reverse" else "做T高抛",
+                        f"{ot['label']} · {label}",
+                        f"{ot['summary']}\n持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
+                        max(60, cooldown // 2),
+                    ))
+                elif ot.get("eod_warn"):
+                    h_alerts.append((
+                        f"t_open_eod:{ot['id']}:{now_dt.date().isoformat()}",
+                        "做T尾盘提醒",
+                        f"⏰ 尾盘做T未闭环 · {label}",
+                        f"{ot['summary']}\n临近 15:00 收盘，请确认是否接回/高抛或留作减仓/加仓。",
+                        24 * 60,
+                    ))
 
             for rule_key, group, title, body, cd in h_alerts:
                 if not self.store.can_alert_holding(updated["id"], rule_key, cd):

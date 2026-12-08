@@ -845,6 +845,7 @@ function renderAll() {
   renderSettings();
   renderHistory();
   renderUsers();
+  renderLiveBoard();
 }
 
 async function loadState() {
@@ -1551,7 +1552,9 @@ function makeTable(headers, rows) {
     const tr = document.createElement("tr");
     for (const cell of row) {
       const td = document.createElement("td");
-      if (cell && typeof cell === "object") {
+      if (cell instanceof Node) {
+        td.appendChild(cell);
+      } else if (cell && typeof cell === "object") {
         td.textContent = cell.text;
         if (cell.cls) td.className = cell.cls;
       } else {
@@ -2353,6 +2356,25 @@ function renderHoldings() {
     const hTStrip = renderIntradayTStrip(h.intraday_t);
     if (hTStrip) card.appendChild(hTStrip);
 
+    // Open half-leg T trades (waiting to buy back or sell high)
+    if (h.open_t_status && h.open_t_status.length) {
+      for (const ot of h.open_t_status) {
+        const otBox = document.createElement("div");
+        otBox.className = `rec-box ${ot.tone || "neutral"}`;
+        otBox.style.cursor = "pointer";
+        otBox.title = "点击填入成交价完成闭环";
+        otBox.addEventListener("click", () => openHoldingTModal(h));
+        const oh = document.createElement("div");
+        oh.className = "rec-score";
+        oh.textContent = ot.label;
+        const os = document.createElement("div");
+        os.className = "rec-summary";
+        os.textContent = ot.summary;
+        otBox.append(oh, os);
+        card.appendChild(otBox);
+      }
+    }
+
     // Active adopted recovery plan progress strip on the card
     if (h.recovery_plan && h.recovery_progress) {
       const rp = h.recovery_progress;
@@ -2391,6 +2413,10 @@ function renderHoldings() {
     if (h.trailing_stop_pct != null) ruleParts.push(`移动止盈 ${h.trailing_stop_pct}%`);
     if (h.market === "fund" && h.fund_lots && h.fund_lots.any_free && h.fund_lots.locked_shares > 0) {
       ruleParts.push(`免罚可卖 ${h.fund_lots.free_shares} 份`);
+    }
+    if (h.t_summary && h.t_summary.count > 0) {
+      const tp = h.t_summary.total_profit;
+      ruleParts.push(`做T ${h.t_summary.count}次 · 降本 ${tp >= 0 ? "+" : ""}¥${tp}`);
     }
     if (!h.recovery_plan && h.loss_diagnosis && h.loss_diagnosis.best_plan && h.loss_diagnosis.best_plan.short_title) {
       ruleParts.push(`最优回本：${h.loss_diagnosis.best_plan.short_title}`);
@@ -2436,6 +2462,13 @@ function renderHoldings() {
       convBtn.textContent = "转换";
       convBtn.addEventListener("click", () => openHoldingConvertModal(h));
       foot.appendChild(convBtn);
+    } else {
+      const tBtn = document.createElement("button");
+      tBtn.type = "button";
+      tBtn.className = "btn sm";
+      tBtn.textContent = "记做T";
+      tBtn.addEventListener("click", () => openHoldingTModal(h));
+      foot.appendChild(tBtn);
     }
 
     const editBtn = document.createElement("button");
@@ -2540,14 +2573,36 @@ async function openHoldingTradeModal(h) {
     } else {
       txnsBox.appendChild(
         makeTable(
-          ["日期", "方向", "成交价", "份额", "备注"],
-          txns.slice(0, 10).map((t) => [
-            t.txn_date,
-            t.side === "buy" ? "买入/加仓" : "卖出/减仓",
-            t.price,
-            t.shares,
-            t.note || "—",
-          ]),
+          ["日期", "方向", "成交价", "份额", "备注", "操作"],
+          txns.slice(0, 20).map((t) => {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn sm danger";
+            delBtn.textContent = "删除";
+            delBtn.addEventListener("click", async () => {
+              if (!confirm(`确定删除 ${t.txn_date} 这笔 ${t.side === "buy" ? "买入" : "卖出"} ${t.shares} 份记录？系统将自动重算份额与均价。`)) {
+                return;
+              }
+              try {
+                const delRes = await api(`/api/holdings/${h.id}/txns/${t.id}`, { method: "DELETE" });
+                toast("已删除该笔记录并自动重算持仓均价");
+                await loadState();
+                const updated = (delRes.holdings || []).find((x) => x.id === h.id) || delRes.holding;
+                if (updated) openHoldingTradeModal(updated);
+                else $("holding-trade-modal").close();
+              } catch (err) {
+                toast(err.message, true);
+              }
+            });
+            return [
+              t.txn_date,
+              t.side === "buy" ? "买入/加仓" : "卖出/减仓",
+              t.price,
+              t.shares,
+              t.note || "—",
+              delBtn,
+            ];
+          }),
         ),
       );
     }
@@ -3131,7 +3186,460 @@ $("discover-only-new")?.addEventListener("change", (e) => {
   renderDiscover();
 });
 
+// ==================== 实时行情看盘 + 自动刷新 ====================
+
+function renderLiveBoard() {
+  const wrap = $("live-board-wrap");
+  if (!wrap || !state) return;
+  const rowsMap = new Map();
+  for (const h of (state.holdings || []).filter((x) => Number(x.shares || 0) > 0)) {
+    const k = `${h.market}:${String(h.symbol).toUpperCase()}`;
+    rowsMap.set(k, {
+      symbol: h.symbol,
+      market: h.market,
+      name: h.name || h.symbol,
+      source: "持仓",
+      last_price: h.last_price,
+      last_change_pct: h.last_change_pct,
+      last_updated: h.last_updated,
+      snap: parseJSON(h.last_indicators) || {},
+      intraday_t: h.intraday_t,
+    });
+  }
+  for (const it of state.items || []) {
+    const k = `${it.market}:${String(it.symbol).toUpperCase()}`;
+    if (rowsMap.has(k)) {
+      rowsMap.get(k).source = "持仓+自选";
+      continue;
+    }
+    rowsMap.set(k, {
+      symbol: it.symbol,
+      market: it.market,
+      name: it.name || it.symbol,
+      source: "自选",
+      last_price: it.last_price,
+      last_change_pct: it.last_change_pct,
+      last_updated: it.last_updated,
+      snap: parseJSON(it.last_indicators) || {},
+      intraday_t: it.intraday_t,
+    });
+  }
+
+  const list = Array.from(rowsMap.values());
+  const meta = $("live-board-meta");
+  if (meta) {
+    const latestTs = list.reduce((m, x) => Math.max(m, Number(x.last_updated || 0)), 0);
+    meta.textContent = latestTs
+      ? `共 ${list.length} 个监控标的 · 最近更新时间 ${fmtTime(latestTs)}`
+      : `共 ${list.length} 个监控标的 · 点击右侧按钮拉取最新实时价`;
+  }
+  wrap.replaceChildren();
+  if (!list.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "暂无持仓或自选标的，可先在上方输入任意代码即时查价。";
+    wrap.appendChild(p);
+    return;
+  }
+
+  const rows = list.map((r) => {
+    const s = r.snap || {};
+    const hi = s.intraday_high;
+    const lo = s.intraday_low;
+    const prev = s.intraday_prev_close;
+    const amp = hi && lo && prev ? `${(((hi - lo) / prev) * 100).toFixed(2)}%` : "—";
+    const it = r.intraday_t;
+    const tTxt = it
+      ? (it.signal === "unsuitable"
+        ? it.label
+        : `${it.label} (${it.t_buy_price}/${it.t_sell_price})`)
+      : (r.market === "fund" ? "场外基金" : "—");
+    return [
+      `${r.name} (${r.symbol})`,
+      r.source,
+      r.last_price != null ? String(r.last_price) : "—",
+      r.last_change_pct != null ? fmtPct(r.last_change_pct) : "—",
+      s.intraday_open != null ? String(s.intraday_open) : "—",
+      hi != null && lo != null ? `${hi} / ${lo}` : "—",
+      s.intraday_vwap != null ? String(s.intraday_vwap) : "—",
+      amp,
+      tTxt,
+      r.last_updated ? fmtTime(r.last_updated) : "未更新",
+    ];
+  });
+  wrap.appendChild(
+    makeTable(
+      ["标的", "来源", "最新价", "涨跌%", "今开", "最高 / 最低", "分时均价", "振幅", "做T信号 (低吸/高抛)", "更新时间"],
+      rows,
+    ),
+  );
+}
+
+$("btn-live-refresh")?.addEventListener("click", async () => {
+  const btn = $("btn-live-refresh");
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
+  try {
+    const res = await api("/api/refresh", { method: "POST" });
+    toast(`实时行情已刷新：检查 ${res.checked} 个，触发 ${res.triggered} 条提醒`);
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即刷新实时价";
+  }
+});
+
+$("live-lookup-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const market = $("live-market").value;
+  const symbol = $("live-symbol").value.trim();
+  if (!symbol) return;
+  const btn = $("btn-live-lookup");
+  btn.disabled = true;
+  btn.textContent = "查询中…";
+  try {
+    const res = await api(`/api/live-quote?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}`);
+    const q = res.quote;
+    const it = res.intraday_t;
+    const box = $("live-lookup-result");
+    box.hidden = false;
+    box.replaceChildren();
+
+    const sum = document.createElement("div");
+    sum.className = "bt-summary";
+    sum.append(
+      statBox(`${q.name} (${q.symbol})`, String(q.price), `${fmtPct(q.change_pct)} · ${q.date || ""}`, pctClass(q.change_pct)),
+      statBox("今开 / 昨收", q.day_open != null ? String(q.day_open) : "—", `昨收 ${q.prev_close ?? "—"}`),
+      statBox("最高 / 最低", q.day_high != null && q.day_low != null ? `${q.day_high} / ${q.day_low}` : "—", `日内振幅 ${q.amplitude_pct != null ? q.amplitude_pct + "%" : "—"}`),
+      statBox("分时均价 (VWAP)", q.vwap != null ? String(q.vwap) : "—", `查询时间 ${fmtTime(res.fetched_at)}`),
+    );
+    box.appendChild(sum);
+    const tStrip = renderIntradayTStrip(it);
+    if (tStrip) {
+      tStrip.style.marginTop = "8px";
+      box.appendChild(tStrip);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "查实时价";
+  }
+});
+
+let autoRefreshTimer = null;
+let autoRefreshBusy = false;
+
+function _applyAutoRefresh(seconds) {
+  if (autoRefreshTimer) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  const sec = Number(seconds || 0);
+  try { localStorage.setItem("mr_auto_refresh_sec", String(sec)); } catch {}
+  if (sec > 0) {
+    autoRefreshTimer = setInterval(async () => {
+      if (document.hidden || autoRefreshBusy || $("app-view")?.hidden) return;
+      autoRefreshBusy = true;
+      try {
+        await api("/api/refresh", { method: "POST" });
+        await loadState();
+      } catch {
+        // silent background retry
+      } finally {
+        autoRefreshBusy = false;
+      }
+    }, sec * 1000);
+  }
+}
+
+$("auto-refresh-select")?.addEventListener("change", (e) => {
+  const sec = Number(e.target.value || 0);
+  _applyAutoRefresh(sec);
+  toast(sec > 0 ? `已开启每 ${sec} 秒自动刷新实时行情` : "已关闭自动刷新");
+});
+
+// ==================== 做 T 记录与自动降本 ====================
+
+let activeTHolding = null;
+
+function _syncTModeUI() {
+  const isOpen = $("htr-mode")?.value === "open";
+  const isRev = $("htr-direction")?.value === "reverse";
+  if ($("htr-open-fields")) $("htr-open-fields").hidden = !isOpen;
+  if ($("htr-closed-fields")) $("htr-closed-fields").hidden = isOpen;
+  if ($("htr-entry-label")) $("htr-entry-label").textContent = isRev ? "已卖出成交价" : "已买入成交价";
+  if ($("htr-target-label")) $("htr-target-label").textContent = isRev ? "目标接回价（≤ 此价推 Bark 买入）" : "目标高抛价（≥ 此价推 Bark 卖出）";
+  if ($("btn-htr-submit")) {
+    $("btn-htr-submit").textContent = isOpen ? "保存半边做 T 并开启到点提醒" : "保存做 T 并自动降本";
+  }
+  _updateTPreview();
+}
+
+function _updateTPreview() {
+  if (!activeTHolding) return;
+  const isOpen = $("htr-mode")?.value === "open";
+  const isRev = $("htr-direction")?.value === "reverse";
+  const qty = Number($("htr-shares").value || 0);
+  const pv = $("htr-preview");
+  if (isOpen) {
+    const ePx = Number($("htr-entry-price").value || 0);
+    const tPx = Number($("htr-target-price").value || 0);
+    if (qty > 0 && ePx > 0 && tPx > 0) {
+      const est = isRev ? (ePx - tPx) * qty : (tPx - ePx) * qty;
+      const totalSh = Number(activeTHolding.shares || 0);
+      const drop = totalSh > 0 ? est / totalSh : 0;
+      pv.textContent = `到达目标价 ${tPx} 时预计赚 ${est >= 0 ? "+" : ""}¥${est.toFixed(2)}（每股降本 ${drop.toFixed(4)}），触发后将发 Bark 提醒`;
+    } else {
+      pv.textContent = "";
+    }
+    return;
+  }
+  const bPx = Number($("htr-buy-price").value || 0);
+  const sPx = Number($("htr-sell-price").value || 0);
+  const fee = Math.max(0, Number($("htr-fee").value || 0));
+  if (qty > 0 && bPx > 0 && sPx > 0) {
+    const net = (sPx - bPx) * qty - fee;
+    const totalSh = Number(activeTHolding.shares || 0);
+    const drop = totalSh > 0 ? net / totalSh : 0;
+    const newAvg = Math.max(0.0001, Number(activeTHolding.avg_cost || 0) - drop);
+    pv.textContent = `预计净收益 ${net >= 0 ? "+" : ""}¥${net.toFixed(2)} · 每股降本 ${drop >= 0 ? "" : "+"}${drop.toFixed(4)} · 摊薄后新均价 ${newAvg.toFixed(4)}`;
+  } else {
+    pv.textContent = "";
+  }
+}
+
+async function openHoldingTModal(h) {
+  activeTHolding = h;
+  $("htr-title").textContent = `${h.name || h.symbol} · 日内做 T 盯盘与记录`;
+  $("htr-id").value = h.id;
+  $("htr-mode").value = "open";
+  $("htr-direction").value = "reverse";
+  const defShares = h.market === "cn" && h.shares >= 200 ? Math.max(100, Math.floor((h.shares * 0.4) / 100) * 100) : Math.max(1, Math.round(h.shares * 0.4));
+  $("htr-shares").value = defShares;
+  $("htr-shares").step = h.market === "cn" ? "100" : "any";
+  $("htr-date").value = new Date().toISOString().slice(0, 10);
+  const refPx = Number(h.last_price ?? h.avg_cost ?? 0);
+  const bandPct = Number(h.intraday_t?.band_pct ?? 1.8) / 100;
+  $("htr-entry-price").value = refPx || "";
+  $("htr-target-price").value = refPx ? (refPx * (1 - bandPct)).toFixed(3) : "";
+  $("htr-buy-price").value = h.intraday_t?.t_buy_price ?? (refPx || "");
+  $("htr-sell-price").value = h.intraday_t?.t_sell_price ?? (refPx || "");
+  $("htr-fee").value = "0";
+  $("htr-note").value = "";
+
+  const info = $("htr-info");
+  info.replaceChildren();
+  const tSum = h.t_summary
+    ? `已闭环做 T ${h.t_summary.count} 次（胜 ${h.t_summary.win_count} 次），累计净收益 ${h.t_summary.total_profit >= 0 ? "+" : ""}¥${h.t_summary.total_profit}，累计每股降本 ${h.t_summary.total_cost_drop}`
+    : "支持先记半边做 T 开启到点提醒（接回/高抛），也可直接记录已完成的来回做 T 自动降本";
+  info.textContent = `当前底仓 ${h.shares} 股 · 成本均价 ${h.avg_cost} · ${tSum}`;
+
+  // Render active open half-leg T trades with one-click close
+  const openBox = $("htr-open-list");
+  openBox.replaceChildren();
+  const openItems = h.open_t_status || [];
+  if (openItems.length) {
+    const oh = document.createElement("div");
+    oh.className = "sub-head";
+    oh.textContent = `📌 进行中的半边做 T（${openItems.length} 笔 · 自动盯盘中）`;
+    openBox.appendChild(oh);
+    for (const ot of openItems) {
+      const card = document.createElement("div");
+      card.className = `rec-box ${ot.tone || "neutral"}`;
+      card.style.marginBottom = "8px";
+      const head = document.createElement("div");
+      head.className = "rec-score";
+      head.textContent = `${ot.label} · ${ot.summary}`;
+
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.flexWrap = "wrap";
+      row.style.gap = "8px";
+      row.style.alignItems = "center";
+      row.style.marginTop = "6px";
+
+      const pxInput = document.createElement("input");
+      pxInput.type = "number";
+      pxInput.step = "any";
+      pxInput.min = "0.0001";
+      pxInput.style.width = "120px";
+      pxInput.placeholder = ot.direction === "reverse" ? "实际接回价" : "实际高抛价";
+      pxInput.value = h.last_price ?? ot.target_price ?? "";
+
+      const feeInput = document.createElement("input");
+      feeInput.type = "number";
+      feeInput.step = "0.01";
+      feeInput.min = "0";
+      feeInput.style.width = "90px";
+      feeInput.placeholder = "费用";
+      feeInput.value = "0";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "btn sm primary";
+      closeBtn.textContent = ot.direction === "reverse" ? "确认已接回并闭环" : "确认已高抛并闭环";
+      closeBtn.addEventListener("click", async () => {
+        const cPx = Number(pxInput.value || 0);
+        if (cPx <= 0) { toast("请输入有效的成交价", true); return; }
+        try {
+          const res = await api(`/api/holdings/${h.id}/t-trades/${ot.id}/close`, {
+            method: "POST",
+            body: JSON.stringify({ close_price: cPx, fee: Number(feeInput.value || 0) }),
+          });
+          const t = res.t_trade;
+          toast(`做 T 已闭环：净收益 ${t.net_profit >= 0 ? "+" : ""}¥${t.net_profit}，均价 ${t.old_avg_cost} → ${t.new_avg_cost}`);
+          await loadState();
+          const updated = (res.holdings || []).find((x) => x.id === h.id) || res.holding;
+          if (updated) openHoldingTModal(updated);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn sm ghost";
+      cancelBtn.textContent = "撤销";
+      cancelBtn.addEventListener("click", async () => {
+        if (!confirm("确定撤销这笔进行中的做 T 盯盘？")) return;
+        try {
+          const res = await api(`/api/holdings/${h.id}/t-trades/${ot.id}`, { method: "DELETE" });
+          toast("已撤销该笔做 T 盯盘");
+          await loadState();
+          const updated = (res.holdings || []).find((x) => x.id === h.id) || res.holding;
+          if (updated) openHoldingTModal(updated);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+
+      row.append(pxInput, feeInput, closeBtn, cancelBtn);
+      card.append(head, row);
+      openBox.appendChild(card);
+    }
+  }
+
+  _syncTModeUI();
+
+  const histBox = $("htr-history");
+  histBox.replaceChildren();
+  try {
+    const res = await api(`/api/holdings/${h.id}/t-trades`);
+    const list = (res.t_trades || []).filter((x) => x.status !== "open");
+    if (list.length) {
+      const sh = document.createElement("div");
+      sh.className = "sub-head";
+      sh.textContent = `历史已闭环做 T 记录（${list.length} 笔）`;
+      histBox.append(
+        sh,
+        makeTable(
+          ["日期", "方向", "股数", "买 / 卖价", "净收益", "均价变化", "备注", "操作"],
+          list.map((t) => {
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn sm danger";
+            delBtn.textContent = "删除";
+            delBtn.addEventListener("click", async () => {
+              if (!confirm(`确定删除 ${t.trade_date} 这笔做 T 记录？系统将自动还原持仓均价。`)) return;
+              try {
+                const delRes = await api(`/api/holdings/${h.id}/t-trades/${t.id}`, { method: "DELETE" });
+                toast("已删除做 T 记录并还原均价");
+                await loadState();
+                const updated = (delRes.holdings || []).find((x) => x.id === h.id) || delRes.holding;
+                if (updated) openHoldingTModal(updated);
+                else $("holding-t-modal").close();
+              } catch (err) {
+                toast(err.message, true);
+              }
+            });
+            return [
+              t.trade_date,
+              t.direction === "reverse" ? "反T" : "正T",
+              t.shares,
+              `${t.buy_price} / ${t.sell_price}`,
+              `${t.net_profit >= 0 ? "+" : ""}¥${t.net_profit}`,
+              `${t.old_avg_cost} → ${t.new_avg_cost}`,
+              t.note || "—",
+              delBtn,
+            ];
+          }),
+        ),
+      );
+    }
+  } catch {}
+  $("holding-t-modal").showModal();
+}
+
+$("btn-close-htr")?.addEventListener("click", () => $("holding-t-modal").close());
+$("htr-mode")?.addEventListener("change", _syncTModeUI);
+$("htr-direction")?.addEventListener("change", () => {
+  const ePx = Number($("htr-entry-price").value || 0);
+  const bandPct = Number(activeTHolding?.intraday_t?.band_pct ?? 1.8) / 100;
+  if (ePx > 0) {
+    const isRev = $("htr-direction").value === "reverse";
+    $("htr-target-price").value = (ePx * (isRev ? 1 - bandPct : 1 + bandPct)).toFixed(3);
+  }
+  _syncTModeUI();
+});
+for (const id of ["htr-shares", "htr-entry-price", "htr-target-price", "htr-buy-price", "htr-sell-price", "htr-fee"]) {
+  $(id)?.addEventListener("input", _updateTPreview);
+}
+
+$("holding-t-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const hid = $("htr-id").value;
+  const isOpen = $("htr-mode").value === "open";
+  try {
+    if (isOpen) {
+      const res = await api(`/api/holdings/${hid}/t-trade/open`, {
+        method: "POST",
+        body: JSON.stringify({
+          direction: $("htr-direction").value,
+          shares: Number($("htr-shares").value),
+          entry_price: Number($("htr-entry-price").value),
+          target_price: Number($("htr-target-price").value),
+          trade_date: $("htr-date").value,
+          note: $("htr-note").value.trim(),
+        }),
+      });
+      toast("已开启半边做 T 盯盘，到达目标价将自动推送 Bark");
+      await loadState();
+      const updated = (res.holdings || []).find((x) => x.id === Number(hid)) || res.holding;
+      if (updated) openHoldingTModal(updated);
+    } else {
+      const res = await api(`/api/holdings/${hid}/t-trade`, {
+        method: "POST",
+        body: JSON.stringify({
+          direction: $("htr-direction").value,
+          shares: Number($("htr-shares").value),
+          buy_price: Number($("htr-buy-price").value),
+          sell_price: Number($("htr-sell-price").value),
+          fee: Number($("htr-fee").value || 0),
+          trade_date: $("htr-date").value,
+          note: $("htr-note").value.trim(),
+        }),
+      });
+      const t = res.t_trade;
+      $("holding-t-modal").close();
+      toast(`做 T 记录已保存：净收益 ${t.net_profit >= 0 ? "+" : ""}¥${t.net_profit}，均价 ${t.old_avg_cost} → ${t.new_avg_cost}`);
+      await loadState();
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 (async function init() {
+  try {
+    const savedSec = Number(localStorage.getItem("mr_auto_refresh_sec") || 0);
+    if ($("auto-refresh-select") && [0, 15, 30, 60].includes(savedSec)) {
+      $("auto-refresh-select").value = String(savedSec);
+      if (savedSec > 0) _applyAutoRefresh(savedSec);
+    }
+  } catch {}
   try {
     const auth = await api("/api/auth/status");
     if (auth.auth_required && !auth.authenticated) {

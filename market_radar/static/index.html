@@ -30,6 +30,12 @@
         <p id="status-line" class="muted">正在加载…</p>
       </div>
       <div class="top-actions">
+        <select id="auto-refresh-select" class="btn" title="定时自动拉取最新实时行情（切后台自动暂停）" style="padding: 7px 10px;">
+          <option value="0">自动刷新：关</option>
+          <option value="15">每15秒刷新</option>
+          <option value="30">每30秒刷新</option>
+          <option value="60">每60秒刷新</option>
+        </select>
         <button id="btn-refresh" class="btn primary" type="button">刷新行情</button>
         <button id="btn-digest" class="btn" type="button">发简报</button>
         <button id="btn-password" class="btn ghost" type="button">改密码</button>
@@ -39,6 +45,7 @@
 
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="holdings" type="button">我的持仓</button>
+      <button class="tab" data-tab="live" type="button">实时行情</button>
       <button class="tab" data-tab="watchlist" type="button">自选监控</button>
       <button class="tab" data-tab="discover" type="button">发现新机会</button>
       <button class="tab" data-tab="settings" type="button">Bark 与推送</button>
@@ -63,6 +70,49 @@
       </div>
 
       <div id="holdings-list" class="grid"></div>
+    </section>
+
+    <section id="tab-live" class="tab-panel" hidden>
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>任意标的即时查价</h2>
+            <p class="muted">直接拉取当前最新价、今开、最高/最低、分时均价（VWAP）、日内振幅及做 T 参考区间</p>
+          </div>
+        </div>
+        <form id="live-lookup-form" class="row-3" style="align-items: end; margin-top: 8px;">
+          <label>
+            市场
+            <select id="live-market">
+              <option value="cn">A股 / 场内ETF</option>
+              <option value="fund">场外基金</option>
+              <option value="hk">港股</option>
+              <option value="us">美股 / ETF</option>
+            </select>
+          </label>
+          <label>
+            标的代码
+            <input id="live-symbol" type="text" placeholder="如 601939 / 510300 / 006479 / NVDA" required>
+          </label>
+          <div class="actions" style="margin: 0;">
+            <button id="btn-live-lookup" type="submit" class="btn primary">查实时价</button>
+          </div>
+        </form>
+        <div id="live-lookup-result" hidden style="margin-top: 12px;"></div>
+      </div>
+
+      <div class="card" style="margin-top: 14px;">
+        <div class="section-head">
+          <div>
+            <h2>实时看盘总览（持仓 + 自选）</h2>
+            <p id="live-board-meta" class="muted">一屏查看当前最新价、今开、高低、分时均价与做 T 时机</p>
+          </div>
+          <div class="top-actions">
+            <button id="btn-live-refresh" class="btn primary" type="button">立即刷新实时价</button>
+          </div>
+        </div>
+        <div id="live-board-wrap" style="overflow-x: auto; margin-top: 8px;"></div>
+      </div>
     </section>
 
     <section id="tab-watchlist" class="tab-panel" hidden>
@@ -910,6 +960,77 @@
       <div class="actions">
         <button type="submit" class="btn primary">确认执行基金转换</button>
       </div>
+    </form>
+  </dialog>
+
+  <dialog id="holding-t-modal" class="modal wide">
+    <form id="holding-t-form" class="form-stack">
+      <div class="section-head">
+        <h2 id="htr-title">记录日内做 T</h2>
+        <button id="btn-close-htr" type="button" class="btn ghost">关闭</button>
+      </div>
+      <input id="htr-id" type="hidden">
+      <div id="htr-info" class="rec-box neutral"></div>
+      <div id="htr-open-list"></div>
+      <div class="row-2">
+        <label>
+          记录模式
+          <select id="htr-mode">
+            <option value="open">仅记半边（开启到点提醒接回 / 高抛）</option>
+            <option value="closed">已做完来回（直接结算并降本）</option>
+          </select>
+        </label>
+        <label>
+          做 T 方向
+          <select id="htr-direction">
+            <option value="reverse">反 T（先卖后买 · 盯盘提醒接回）</option>
+            <option value="positive">正 T（先买后卖 · 盯盘提醒高抛）</option>
+          </select>
+        </label>
+      </div>
+      <div class="row-2">
+        <label>
+          做 T 股数（份）
+          <input id="htr-shares" type="number" step="100" min="1" required>
+        </label>
+        <label>
+          交易日期
+          <input id="htr-date" type="date">
+        </label>
+      </div>
+      <div id="htr-open-fields" class="row-2">
+        <label>
+          <span id="htr-entry-label">已卖出成交价</span>
+          <input id="htr-entry-price" type="number" step="any" min="0.0001">
+        </label>
+        <label>
+          <span id="htr-target-label">目标接回价（到达即推 Bark）</span>
+          <input id="htr-target-price" type="number" step="any" min="0.0001">
+        </label>
+      </div>
+      <div id="htr-closed-fields" class="row-3" hidden>
+        <label>
+          买入价
+          <input id="htr-buy-price" type="number" step="any" min="0.0001">
+        </label>
+        <label>
+          卖出价
+          <input id="htr-sell-price" type="number" step="any" min="0.0001">
+        </label>
+        <label>
+          手续费 + 印花税（RMB）
+          <input id="htr-fee" type="number" step="0.01" min="0" value="0">
+        </label>
+      </div>
+      <label>
+        备注
+        <input id="htr-note" type="text" placeholder="如 冲高反T卖出，等回落分时均价下方接回">
+      </label>
+      <p id="htr-preview" class="muted" style="margin: 0;"></p>
+      <div class="actions">
+        <button id="btn-htr-submit" type="submit" class="btn primary">保存半边做 T 并开启到点提醒</button>
+      </div>
+      <div id="htr-history" style="margin-top: 8px;"></div>
     </form>
   </dialog>
 

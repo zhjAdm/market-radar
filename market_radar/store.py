@@ -240,6 +240,25 @@ class Store:
                 last_sent REAL NOT NULL,
                 PRIMARY KEY (holding_id, rule)
             );
+            CREATE TABLE IF NOT EXISTS holding_t_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                holding_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL DEFAULT 1,
+                direction TEXT NOT NULL DEFAULT 'positive',
+                status TEXT NOT NULL DEFAULT 'closed',
+                target_price REAL,
+                shares REAL NOT NULL,
+                buy_price REAL NOT NULL,
+                sell_price REAL NOT NULL,
+                fee REAL NOT NULL DEFAULT 0,
+                net_profit REAL NOT NULL,
+                cost_drop REAL NOT NULL,
+                old_avg_cost REAL NOT NULL,
+                new_avg_cost REAL NOT NULL,
+                trade_date TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
             """
         )
         self._migrate()
@@ -270,6 +289,15 @@ class Store:
             if "recovery_plan" not in hold_cols:
                 self.db.execute(
                     "ALTER TABLE holdings ADD COLUMN recovery_plan TEXT NOT NULL DEFAULT ''"
+                )
+            t_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(holding_t_trades)")}
+            if "status" not in t_cols:
+                self.db.execute(
+                    "ALTER TABLE holding_t_trades ADD COLUMN status TEXT NOT NULL DEFAULT 'closed'"
+                )
+            if "target_price" not in t_cols:
+                self.db.execute(
+                    "ALTER TABLE holding_t_trades ADD COLUMN target_price REAL"
                 )
 
             # Ensure default admin user (id=1) exists.
@@ -1063,6 +1091,8 @@ class Store:
         for r in rows:
             d = dict(r)
             txns = self._holding_txns_asc(int(d["id"])) if d.get("market") == "fund" else []
+            d["t_summary"] = self._holding_t_summary(int(d["id"]))
+            d["open_t_trades"] = self._holding_open_t_trades(int(d["id"]))
             out.append(_enrich_holding(d, txns=txns))
         return out
 
@@ -1081,7 +1111,360 @@ class Store:
             return None
         d = dict(row)
         txns = self._holding_txns_asc(int(d["id"])) if d.get("market") == "fund" else []
+        d["t_summary"] = self._holding_t_summary(int(d["id"]))
+        d["open_t_trades"] = self._holding_open_t_trades(int(d["id"]))
         return _enrich_holding(d, txns=txns)
+
+    def _holding_open_t_trades(self, holding_id: int) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM holding_t_trades WHERE holding_id=? AND status='open' ORDER BY id DESC",
+            (int(holding_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _holding_t_summary(self, holding_id: int) -> dict | None:
+        row = self.db.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(net_profit), 0) AS total_profit,
+                   COALESCE(SUM(cost_drop), 0) AS total_cost_drop,
+                   COALESCE(SUM(CASE WHEN net_profit > 0 THEN 1 ELSE 0 END), 0) AS win_cnt
+            FROM holding_t_trades
+            WHERE holding_id=? AND status='closed'
+            """,
+            (int(holding_id),),
+        ).fetchone()
+        if not row or int(row["cnt"] or 0) == 0:
+            return None
+        return {
+            "count": int(row["cnt"]),
+            "win_count": int(row["win_cnt"] or 0),
+            "total_profit": round(float(row["total_profit"] or 0), 2),
+            "total_cost_drop": round(float(row["total_cost_drop"] or 0), 4),
+        }
+
+    def list_t_trades(self, holding_id: int, *, user_id: int = 1) -> list[dict]:
+        rows = self.db.execute(
+            """
+            SELECT * FROM holding_t_trades
+            WHERE holding_id=? AND user_id=?
+            ORDER BY trade_date DESC, id DESC
+            LIMIT 100
+            """,
+            (int(holding_id), int(user_id)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_t_trade(
+        self,
+        holding_id: int,
+        *,
+        direction: str = "positive",
+        shares: float,
+        buy_price: float,
+        sell_price: float,
+        fee: float = 0.0,
+        trade_date: str = "",
+        note: str = "",
+        user_id: int = 1,
+    ) -> dict:
+        """Record an intraday T+0 round-trip trade and automatically adjust holding avg_cost."""
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            raise ValueError("持仓记录不存在")
+        if cur.get("market") == "fund":
+            raise ValueError("场外公募基金不支持日内做 T 记录")
+        total_shares = float(cur.get("shares") or 0)
+        if total_shares <= 0:
+            raise ValueError("当前持仓份额为 0，无法记录做 T")
+
+        qty = float(shares or 0)
+        b_px = float(buy_price or 0)
+        s_px = float(sell_price or 0)
+        f_amt = max(0.0, float(fee or 0))
+        if qty <= 0 or b_px <= 0 or s_px <= 0:
+            raise ValueError("做 T 股数、买入价与卖出价必须大于 0")
+        if qty > total_shares + 1e-6:
+            raise ValueError(f"做 T 股数（{qty:g}）不能超过当前底仓（{total_shares:g}）")
+
+        dir_norm = "reverse" if str(direction).strip().lower() == "reverse" else "positive"
+        gross_profit = (s_px - b_px) * qty
+        net_profit = round(gross_profit - f_amt, 2)
+        cost_drop = round(net_profit / total_shares, 4)
+        old_avg = float(cur["avg_cost"])
+        new_avg = round(max(0.0001, old_avg - cost_drop), 4)
+        t_date = str(trade_date or date.today().isoformat()).strip()
+        now = time.time()
+
+        with self.db:
+            self.db.execute(
+                "UPDATE holdings SET avg_cost=? WHERE id=? AND user_id=?",
+                (new_avg, int(holding_id), int(user_id)),
+            )
+            c = self.db.execute(
+                """
+                INSERT INTO holding_t_trades(
+                    holding_id, user_id, direction, shares, buy_price, sell_price, fee,
+                    net_profit, cost_drop, old_avg_cost, new_avg_cost, trade_date, note, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(holding_id),
+                    int(user_id),
+                    dir_norm,
+                    round(qty, 4),
+                    round(b_px, 4),
+                    round(s_px, 4),
+                    round(f_amt, 2),
+                    net_profit,
+                    cost_drop,
+                    round(old_avg, 4),
+                    new_avg,
+                    t_date,
+                    str(note or "").strip(),
+                    now,
+                ),
+            )
+            t_id = int(c.lastrowid)
+
+        t_row = self.db.execute("SELECT * FROM holding_t_trades WHERE id=?", (t_id,)).fetchone()
+        return {
+            "t_trade": dict(t_row),
+            "holding": self.get_holding(holding_id, user_id=user_id),
+        }
+
+    def open_t_trade(
+        self,
+        holding_id: int,
+        *,
+        direction: str = "reverse",
+        shares: float,
+        entry_price: float,
+        target_price: float,
+        trade_date: str = "",
+        note: str = "",
+        user_id: int = 1,
+    ) -> dict:
+        """Open a half-leg intraday T trade to monitor target buy-back / sell-high alerts."""
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            raise ValueError("持仓记录不存在")
+        if cur.get("market") == "fund":
+            raise ValueError("场外公募基金不支持日内做 T 盯盘")
+        total_shares = float(cur.get("shares") or 0)
+        if total_shares <= 0:
+            raise ValueError("当前持仓份额为 0")
+
+        qty = float(shares or 0)
+        e_px = float(entry_price or 0)
+        t_px = float(target_price or 0)
+        if qty <= 0 or e_px <= 0 or t_px <= 0:
+            raise ValueError("做 T 股数、成交价与目标价必须大于 0")
+        if qty > total_shares + 1e-6:
+            raise ValueError(f"做 T 股数（{qty:g}）不能超过当前底仓（{total_shares:g}）")
+
+        dir_norm = "reverse" if str(direction).strip().lower() == "reverse" else "positive"
+        buy_px = e_px if dir_norm == "positive" else 0.0
+        sell_px = e_px if dir_norm == "reverse" else 0.0
+        old_avg = round(float(cur["avg_cost"]), 4)
+        t_date = str(trade_date or date.today().isoformat()).strip()
+        now = time.time()
+
+        with self.db:
+            c = self.db.execute(
+                """
+                INSERT INTO holding_t_trades(
+                    holding_id, user_id, direction, status, target_price, shares, buy_price, sell_price, fee,
+                    net_profit, cost_drop, old_avg_cost, new_avg_cost, trade_date, note, created_at
+                ) VALUES(?, ?, ?, 'open', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(holding_id),
+                    int(user_id),
+                    dir_norm,
+                    round(t_px, 4),
+                    round(qty, 4),
+                    round(buy_px, 4),
+                    round(sell_px, 4),
+                    old_avg,
+                    old_avg,
+                    t_date,
+                    str(note or "").strip(),
+                    now,
+                ),
+            )
+            t_id = int(c.lastrowid)
+        t_row = self.db.execute("SELECT * FROM holding_t_trades WHERE id=?", (t_id,)).fetchone()
+        return {
+            "t_trade": dict(t_row),
+            "holding": self.get_holding(holding_id, user_id=user_id),
+        }
+
+    def close_t_trade(
+        self,
+        holding_id: int,
+        t_id: int,
+        *,
+        close_price: float,
+        fee: float = 0.0,
+        note: str | None = None,
+        user_id: int = 1,
+    ) -> dict:
+        """Close an open half-leg T trade with actual fill price and automatically adjust avg_cost."""
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            raise ValueError("持仓记录不存在")
+        row = self.db.execute(
+            "SELECT * FROM holding_t_trades WHERE id=? AND holding_id=? AND user_id=?",
+            (int(t_id), int(holding_id), int(user_id)),
+        ).fetchone()
+        if not row:
+            raise ValueError("做 T 记录不存在")
+        if row["status"] != "open":
+            raise ValueError("该笔做 T 已闭环完成")
+
+        c_px = float(close_price or 0)
+        f_amt = max(0.0, float(fee or 0))
+        if c_px <= 0:
+            raise ValueError("闭环成交价必须大于 0")
+
+        total_shares = float(cur.get("shares") or 0)
+        if total_shares <= 0:
+            raise ValueError("当前持仓份额为 0")
+
+        qty = float(row["shares"])
+        if row["direction"] == "reverse":
+            b_px = c_px
+            s_px = float(row["sell_price"])
+        else:
+            b_px = float(row["buy_price"])
+            s_px = c_px
+
+        net_profit = round((s_px - b_px) * qty - f_amt, 2)
+        cost_drop = round(net_profit / total_shares, 4)
+        old_avg = float(cur["avg_cost"])
+        new_avg = round(max(0.0001, old_avg - cost_drop), 4)
+        new_note = row["note"] if note is None or not str(note).strip() else str(note).strip()
+
+        with self.db:
+            self.db.execute(
+                """
+                UPDATE holding_t_trades
+                SET status='closed', buy_price=?, sell_price=?, fee=?,
+                    net_profit=?, cost_drop=?, old_avg_cost=?, new_avg_cost=?, note=?
+                WHERE id=? AND holding_id=? AND user_id=?
+                """,
+                (
+                    round(b_px, 4),
+                    round(s_px, 4),
+                    round(f_amt, 2),
+                    net_profit,
+                    cost_drop,
+                    round(old_avg, 4),
+                    new_avg,
+                    new_note,
+                    int(t_id),
+                    int(holding_id),
+                    int(user_id),
+                ),
+            )
+            self.db.execute(
+                "UPDATE holdings SET avg_cost=? WHERE id=? AND user_id=?",
+                (new_avg, int(holding_id), int(user_id)),
+            )
+            self.db.execute(
+                "DELETE FROM holding_cooldown WHERE holding_id=? AND rule LIKE ?",
+                (int(holding_id), f"t_open_%:{int(t_id)}%"),
+            )
+
+        t_row = self.db.execute("SELECT * FROM holding_t_trades WHERE id=?", (int(t_id),)).fetchone()
+        return {
+            "t_trade": dict(t_row),
+            "holding": self.get_holding(holding_id, user_id=user_id),
+        }
+
+    def delete_t_trade(self, holding_id: int, t_id: int, *, user_id: int = 1) -> dict | None:
+        """Delete a mistakenly entered T-trade record and restore holding avg_cost if it was closed."""
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            return None
+        row = self.db.execute(
+            "SELECT * FROM holding_t_trades WHERE id=? AND holding_id=? AND user_id=?",
+            (int(t_id), int(holding_id), int(user_id)),
+        ).fetchone()
+        if not row:
+            return None
+        with self.db:
+            self.db.execute(
+                "DELETE FROM holding_t_trades WHERE id=? AND holding_id=? AND user_id=?",
+                (int(t_id), int(holding_id), int(user_id)),
+            )
+            if row["status"] == "closed":
+                restored_avg = round(max(0.0001, float(cur["avg_cost"]) + float(row["cost_drop"])), 4)
+                self.db.execute(
+                    "UPDATE holdings SET avg_cost=? WHERE id=? AND user_id=?",
+                    (restored_avg, int(holding_id), int(user_id)),
+                )
+        return self.get_holding(holding_id, user_id=user_id)
+
+    def delete_holding_txn(self, holding_id: int, txn_id: int, *, user_id: int = 1) -> dict | None:
+        """Delete a mistakenly entered buy/sell transaction and recompute holding shares & avg_cost."""
+        cur = self.get_holding(holding_id, user_id=user_id)
+        if not cur:
+            return None
+        row = self.db.execute(
+            "SELECT * FROM holding_txns WHERE id=? AND holding_id=? AND user_id=?",
+            (int(txn_id), int(holding_id), int(user_id)),
+        ).fetchone()
+        if not row:
+            return None
+
+        with self.db:
+            self.db.execute(
+                "DELETE FROM holding_txns WHERE id=? AND holding_id=? AND user_id=?",
+                (int(txn_id), int(holding_id), int(user_id)),
+            )
+            rem_txns = self.db.execute(
+                "SELECT side, shares, price, txn_date FROM holding_txns WHERE holding_id=? ORDER BY txn_date ASC, id ASC",
+                (int(holding_id),),
+            ).fetchall()
+
+            cur_sh = 0.0
+            cur_cost = 0.0
+            earliest_buy_date = ""
+            for t in rem_txns:
+                side = str(t["side"]).lower()
+                sh = float(t["shares"] or 0)
+                px = float(t["price"] or 0)
+                if side == "buy":
+                    if not earliest_buy_date and t["txn_date"]:
+                        earliest_buy_date = str(t["txn_date"])
+                    new_sh = cur_sh + sh
+                    cur_cost = (cur_sh * cur_cost + sh * px) / new_sh if new_sh > 0 else 0.0
+                    cur_sh = new_sh
+                else:
+                    cur_sh = max(0.0, cur_sh - sh)
+                    if cur_sh <= 1e-6:
+                        cur_sh = 0.0
+                        cur_cost = 0.0
+
+            # Re-apply any cumulative closed T-trade net profit against remaining shares
+            if cur_sh > 1e-6:
+                t_row = self.db.execute(
+                    "SELECT COALESCE(SUM(net_profit), 0) AS tp FROM holding_t_trades WHERE holding_id=? AND status='closed'",
+                    (int(holding_id),),
+                ).fetchone()
+                total_t_profit = float(t_row["tp"] or 0) if t_row else 0.0
+                if abs(total_t_profit) > 1e-9:
+                    cur_cost = max(0.0001, cur_cost - total_t_profit / cur_sh)
+
+            new_enabled = 1 if cur_sh > 1e-6 else 0
+            new_buy_date = earliest_buy_date or cur.get("buy_date") or ""
+            self.db.execute(
+                "UPDATE holdings SET shares=?, avg_cost=?, buy_date=?, enabled=? WHERE id=? AND user_id=?",
+                (round(cur_sh, 4), round(cur_cost, 4), new_buy_date, new_enabled, int(holding_id), int(user_id)),
+            )
+        return self.get_holding(holding_id, user_id=user_id)
 
     def _holding_txns_asc(self, holding_id: int) -> list[dict]:
         rows = self.db.execute(
@@ -1256,6 +1639,7 @@ class Store:
     def delete_holding(self, holding_id: int, user_id: int = 1) -> bool:
         with self.db:
             self.db.execute("DELETE FROM holding_txns WHERE holding_id=? AND user_id=?", (int(holding_id), int(user_id)))
+            self.db.execute("DELETE FROM holding_t_trades WHERE holding_id=? AND user_id=?", (int(holding_id), int(user_id)))
             self.db.execute("DELETE FROM holding_cooldown WHERE holding_id=?", (int(holding_id),))
             cur = self.db.execute("DELETE FROM holdings WHERE id=? AND user_id=?", (int(holding_id), int(user_id)))
             return cur.rowcount > 0

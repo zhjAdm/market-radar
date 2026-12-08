@@ -1889,3 +1889,77 @@ def evaluate_intraday_t(
         "pivot_r1": pivot_r1,
         "atr_pct": atr_f,
     }
+
+
+def evaluate_open_t_trades(holding: dict, *, now_dt=None) -> list[dict]:
+    """Evaluate open half-leg T trades (e.g. reverse-T sold waiting to buy back, or positive-T bought waiting to sell)."""
+    open_list = holding.get("open_t_trades") or []
+    if not open_list:
+        return []
+    last_price = holding.get("last_price")
+    cur_px = float(last_price) if last_price is not None and float(last_price) > 0 else None
+    mkt = str(holding.get("market") or "cn").lower()
+
+    results: list[dict] = []
+    for t in open_list:
+        direction = str(t.get("direction") or "reverse")
+        qty = float(t.get("shares") or 0)
+        tgt = float(t.get("target_price") or 0)
+        entry_px = float(t.get("sell_price") or 0) if direction == "reverse" else float(t.get("buy_price") or 0)
+        dist_pct = round((tgt / cur_px - 1.0) * 100.0, 2) if (cur_px and tgt > 0) else None
+
+        if direction == "reverse":
+            hit = bool(cur_px is not None and tgt > 0 and cur_px <= tgt)
+            est_profit = round((entry_px - cur_px) * qty, 2) if cur_px is not None else None
+            op = "≤"
+            if hit:
+                status = "hit"
+                tone = "good"
+                label = "🟢 反T接回买点到达"
+                summary = f"现价 {cur_px} ≤ 目标接回价 {tgt}（卖价 {entry_px} × {qty:g}股，预计赚 {est_profit:+.2f}元）"
+            else:
+                status = "waiting"
+                tone = "neutral"
+                label = "⏳ 反T待接回"
+                d_txt = f"还差 {dist_pct:+.1f}%" if dist_pct is not None else ""
+                summary = f"已卖 {qty:g}股 @ {entry_px} → 目标接回 {op}{tgt}（{d_txt}）"
+        else:
+            hit = bool(cur_px is not None and tgt > 0 and cur_px >= tgt)
+            est_profit = round((cur_px - entry_px) * qty, 2) if cur_px is not None else None
+            op = "≥"
+            if hit:
+                status = "hit"
+                tone = "warn"
+                label = "🟠 正T高抛卖点到达"
+                summary = f"现价 {cur_px} ≥ 目标高抛价 {tgt}（买价 {entry_px} × {qty:g}股，预计赚 {est_profit:+.2f}元）"
+            else:
+                status = "waiting"
+                tone = "neutral"
+                label = "⏳ 正T待高抛"
+                d_txt = f"还差 {dist_pct:+.1f}%" if dist_pct is not None else ""
+                summary = f"已买 {qty:g}股 @ {entry_px} → 目标高抛 {op}{tgt}（{d_txt}）"
+
+        eod_warn = False
+        if mkt == "cn" and not hit and now_dt is not None:
+            hhmm = now_dt.hour * 100 + now_dt.minute
+            if 1440 <= hhmm <= 1500 and str(t.get("trade_date") or "") == now_dt.date().isoformat():
+                eod_warn = True
+
+        results.append({
+            "id": t["id"],
+            "direction": direction,
+            "shares": qty,
+            "entry_price": entry_px,
+            "target_price": tgt,
+            "trade_date": t.get("trade_date"),
+            "note": t.get("note") or "",
+            "distance_pct": dist_pct,
+            "est_profit": est_profit,
+            "hit": hit,
+            "eod_warn": eod_warn,
+            "status": status,
+            "tone": tone,
+            "label": label,
+            "summary": summary,
+        })
+    return results

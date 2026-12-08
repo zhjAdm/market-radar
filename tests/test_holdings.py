@@ -832,3 +832,169 @@ def test_intraday_t_radar_rules_and_alerts(tmp_path: Path):
         assert it["signal"] == "t_sell"
         assert it["anchor_source"] == "分时均价"
         assert any(e["kind"] == "日内做T" for e in st["history"])
+
+
+def test_live_quote_endpoint_and_t_trade_ledger(tmp_path: Path):
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(
+            symbol,
+            market,
+            "建设银行",
+            price=12.30,
+            change_pct=1.65,
+            currency="CNY",
+            date="2026-12-08",
+            day_open=12.10,
+            day_high=12.40,
+            day_low=12.00,
+            prev_close=12.10,
+            vwap=12.20,
+        )
+
+    cfg = Config(data_dir=tmp_path / "data_live_t", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        # 1. Live quote lookup endpoint
+        rq = client.get("/api/live-quote?symbol=601939&market=cn")
+        assert rq.status_code == 200
+        q = rq.json()["quote"]
+        assert q["price"] == 12.30
+        assert q["vwap"] == 12.20
+        assert q["amplitude_pct"] == round((12.40 - 12.00) / 12.10 * 100.0, 2)
+        assert rq.json()["intraday_t"] is not None
+
+        # 2. Record T-trade on CN holding -> lowers avg_cost, keeps shares unchanged
+        h = client.post(
+            "/api/holdings",
+            json={"symbol": "601939", "market": "cn", "name": "建设银行", "shares": 1000, "avg_cost": 12.50},
+        ).json()["holding"]
+        hid = h["id"]
+
+        # Positive T: 400 shares bought @ 12.00, sold @ 12.50, fee 5.0 -> net profit = +195.0, cost_drop = 0.195
+        rt = client.post(
+            f"/api/holdings/{hid}/t-trade",
+            json={
+                "direction": "positive",
+                "shares": 400,
+                "buy_price": 12.00,
+                "sell_price": 12.50,
+                "fee": 5.0,
+                "note": "早盘低吸午盘高抛",
+            },
+        )
+        assert rt.status_code == 200
+        t_rec = rt.json()["t_trade"]
+        assert t_rec["net_profit"] == 195.0
+        assert t_rec["cost_drop"] == 0.195
+        assert t_rec["old_avg_cost"] == 12.5
+        assert t_rec["new_avg_cost"] == 12.305
+
+        h_after = rt.json()["holding"]
+        assert h_after["shares"] == 1000.0
+        assert h_after["avg_cost"] == 12.305
+        assert h_after["t_summary"]["count"] == 1
+        assert h_after["t_summary"]["win_count"] == 1
+        assert h_after["t_summary"]["total_profit"] == 195.0
+
+        # 3. List T-trades history & delete mistakenly entered T-trade -> restores avg_cost
+        rlist = client.get(f"/api/holdings/{hid}/t-trades")
+        assert rlist.status_code == 200
+        assert len(rlist.json()["t_trades"]) == 1
+        t_id = rlist.json()["t_trades"][0]["id"]
+
+        r_del_t = client.delete(f"/api/holdings/{hid}/t-trades/{t_id}")
+        assert r_del_t.status_code == 200
+        assert r_del_t.json()["holding"]["avg_cost"] == 12.5
+        assert r_del_t.json()["holding"]["t_summary"] is None
+
+        # 4. Add a duplicate buy txn, then delete it -> shares & avg_cost recompute cleanly
+        client.post(
+            f"/api/holdings/{hid}/trade",
+            json={"side": "buy", "shares": 500, "price": 10.0, "note": "误填重复加仓"},
+        )
+        txns = client.get(f"/api/holdings/{hid}/txns").json()["txns"]
+        wrong_txn = next(x for x in txns if x["note"] == "误填重复加仓")
+        r_del_txn = client.delete(f"/api/holdings/{hid}/txns/{wrong_txn['id']}")
+        assert r_del_txn.status_code == 200
+        h_restored = r_del_txn.json()["holding"]
+        assert h_restored["shares"] == 1000.0
+        assert h_restored["avg_cost"] == 12.5
+
+        # 5. Fund holding rejects T-trade
+        hf = client.post(
+            "/api/holdings",
+            json={"symbol": "006479", "market": "fund", "name": "纳指联接", "shares": 100, "avg_cost": 8.0},
+        ).json()["holding"]
+        rf = client.post(
+            f"/api/holdings/{hf['id']}/t-trade",
+            json={"shares": 50, "buy_price": 7.5, "sell_price": 7.8},
+        )
+        assert rf.status_code == 400
+
+
+def test_open_half_t_trade_target_alert_and_close(tmp_path: Path):
+    px_box = {"px": 12.40}
+
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(
+            symbol,
+            market,
+            "建设银行",
+            price=px_box["px"],
+            change_pct=0.5,
+            currency="CNY",
+            date="2026-12-08",
+            day_open=12.30,
+            day_high=12.50,
+            day_low=11.90,
+            prev_close=12.30,
+            vwap=12.25,
+        )
+
+    cfg = Config(data_dir=tmp_path / "data_open_t", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        h = client.post(
+            "/api/holdings",
+            json={"symbol": "601939", "market": "cn", "name": "建设银行", "shares": 1000, "avg_cost": 12.50},
+        ).json()["holding"]
+        hid = h["id"]
+
+        # 1. Open reverse-T: sold 400 shares @ 12.40, target buy-back <= 12.00
+        ro = client.post(
+            f"/api/holdings/{hid}/t-trade/open",
+            json={
+                "direction": "reverse",
+                "shares": 400,
+                "entry_price": 12.40,
+                "target_price": 12.00,
+                "note": "反T先卖等回落接回",
+            },
+        )
+        assert ro.status_code == 200
+        open_id = ro.json()["t_trade"]["id"]
+        # avg_cost unchanged while open
+        assert ro.json()["holding"]["avg_cost"] == 12.50
+        assert ro.json()["holding"]["open_t_status"][0]["status"] == "waiting"
+
+        # 2. Price drops to 11.95 (<= 12.00) -> refresh triggers "做T接回" alert!
+        px_box["px"] = 11.95
+        r_ref = client.post("/api/holdings/refresh")
+        assert r_ref.status_code == 200
+        h_hit = r_ref.json()["holdings"][0]
+        assert h_hit["open_t_status"][0]["hit"] is True
+        assert h_hit["open_t_status"][0]["label"] == "🟢 反T接回买点到达"
+
+        hist = client.get("/api/state").json()["history"]
+        assert any(e["kind"] == "做T接回" and "反T接回买点到达" in e["title"] for e in hist)
+
+        # 3. Close reverse-T @ 11.95 with fee 4.0 -> net profit = (12.40 - 11.95)*400 - 4 = 176.0 -> avg_cost = 12.324
+        rc = client.post(
+            f"/api/holdings/{hid}/t-trades/{open_id}/close",
+            json={"close_price": 11.95, "fee": 4.0},
+        )
+        assert rc.status_code == 200
+        assert rc.json()["t_trade"]["net_profit"] == 176.0
+        assert rc.json()["holding"]["avg_cost"] == 12.324
+        assert rc.json()["holding"]["open_t_status"] == []
+        assert rc.json()["holding"]["t_summary"]["count"] == 1
