@@ -665,3 +665,82 @@ def test_adopt_recovery_plan_progress_and_milestone_alerts(tmp_path: Path):
         assert h_lock_after["recovery_progress"]["status"] == "blocked_7d"
         assert len(h_lock_after["recovery_progress"]["triggered_steps"]) == 0
         assert len(h_lock_after["recovery_progress"]["blocked_steps"]) == 1
+
+
+def test_merge_multiple_simultaneous_alerts_into_single_push(tmp_path: Path):
+    prices = {
+        "510300": (3.80, 0.0, 50.0),
+        "512890": (1.02, 0.2, 50.0),
+        "601939": (12.40, -0.5, 50.0),
+    }
+
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        px, chg, pct = prices[symbol]
+        names = {"510300": "沪深300ETF", "512890": "红利低波ETF", "601939": "建设银行"}
+        return Quote(symbol, market, names[symbol], px, chg, "CNY", percentile=pct)
+
+    cfg = Config(data_dir=tmp_path / "data_merge", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    sent_pushes: list[dict] = []
+
+    async def _fake_deliver(settings, *, title, body, group, level="active"):
+        sent_pushes.append({"title": title, "body": body, "group": group, "level": level})
+        return True, ""
+
+    with TestClient(app) as client:
+        app.state.engine._deliver = _fake_deliver
+        # 1 watchlist item + 2 holdings created at neutral prices (no alert on creation)
+        client.post(
+            "/api/items",
+            json={"symbol": "510300", "market": "cn", "name": "沪深300ETF", "price_below": 3.60},
+        )
+        client.post(
+            "/api/holdings",
+            json={
+                "symbol": "512890",
+                "market": "cn",
+                "name": "红利低波ETF",
+                "shares": 1000,
+                "avg_cost": 1.00,
+                "take_profit_pct": 15.0,
+            },
+        )
+        client.post(
+            "/api/holdings",
+            json={
+                "symbol": "601939",
+                "market": "cn",
+                "name": "建设银行",
+                "shares": 500,
+                "avg_cost": 12.50,
+                "stop_loss_pct": 10.0,
+            },
+        )
+
+        # Now move all 3 prices to trigger simultaneously in one poll cycle
+        prices["510300"] = (3.50, -3.5, 15.0)   # price_below
+        prices["512890"] = (1.30, 2.5, 85.0)    # take_profit (+30%)
+        prices["601939"] = (10.00, -4.0, 50.0)  # stop_loss (-20%)
+        sent_pushes.clear()
+        r = client.post("/api/refresh")
+        assert r.status_code == 200
+        assert r.json()["triggered"] >= 3
+
+        # All simultaneous alerts for the same user MUST be merged into 1 single Bark push!
+        assert len(sent_pushes) == 1
+        merged = sent_pushes[0]
+        assert "合并提醒" in merged["title"]
+        assert "1." in merged["body"] and "2." in merged["body"] and "3." in merged["body"]
+        assert "沪深300ETF" in merged["body"]
+        assert "红利低波ETF" in merged["body"]
+        assert "建设银行" in merged["body"]
+
+        # Individual alert history records are still preserved for filtering in UI
+        hist = client.get("/api/state").json()["history"]
+        assert len(hist) >= 3
+
+        # Second refresh immediately after -> cooldown prevents re-sending
+        sent_pushes.clear()
+        r2 = client.post("/api/refresh")
+        assert r2.status_code == 200
+        assert len(sent_pushes) == 0

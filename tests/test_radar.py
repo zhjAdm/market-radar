@@ -312,16 +312,17 @@ def test_app_auth_crud_refresh_and_bark_push(tmp_path):
         assert refreshed.status_code == 200
         assert refreshed.json()["checked"] == 1
         assert refreshed.json()["triggered"] == 2
-        assert len(pushes) == 3  # 1 test + 2 alerts
+        assert len(pushes) == 2  # 1 test + 1 merged push for 2 simultaneous alerts
+        assert "合并提醒" in pushes[1]
 
         # Second immediate refresh is suppressed by cooldown
         refreshed2 = client.post("/api/refresh")
         assert refreshed2.json()["triggered"] == 0
-        assert len(pushes) == 3
+        assert len(pushes) == 2
 
         # Send manual digest
         assert client.post("/api/digest").status_code == 200
-        assert len(pushes) == 4
+        assert len(pushes) == 3
 
         # Delete item
         assert client.delete(f"/api/items/{item_id}").status_code == 200

@@ -719,6 +719,7 @@ class RadarEngine:
         quote_cache: dict[tuple[str, str], tuple[Quote | None, str]] = {}
         bars_cache: dict[tuple[str, str], tuple[list, dict]] = {}
         user_settings_cache: dict[int, dict] = {}
+        pending_by_user: dict[int, list[dict]] = {}
 
         def _get_user_settings(uid: int) -> dict:
             if uid not in user_settings_cache:
@@ -795,20 +796,27 @@ class RadarEngine:
             for rule_key, group, title, body in alerts:
                 if not self.store.can_notify(item["id"], rule_key, item["cooldown_minutes"]):
                     continue
-                delivered, err_text = await self._deliver(
-                    u_settings, title=title, body=body, group=group, level="timeSensitive"
-                )
-                self.store.mark_notified(item["id"], rule_key)
-                self.store.record_history(
-                    kind=group, title=title, body=body, delivered=delivered, error=err_text,
-                    item_id=item["id"], symbol=item["symbol"], name=label, user_id=item_uid,
-                )
-                triggered += 1
+                pending_by_user.setdefault(item_uid, []).append({
+                    "group": group,
+                    "title": title,
+                    "body": body,
+                    "item_id": item["id"],
+                    "symbol": item["symbol"],
+                    "name": label,
+                    "mark_sent": lambda iid=item["id"], rk=rule_key: self.store.mark_notified(iid, rk),
+                })
 
             # Strategy rules: edge-triggered (once per bar per signal) + cooldown.
             if len(bars) >= 3:
-                triggered += await self._run_strategies(
-                    item, label, quote, bars, snap, u_settings, user_id=item_uid
+                await self._run_strategies(
+                    item,
+                    label,
+                    quote,
+                    bars,
+                    snap,
+                    u_settings,
+                    user_id=item_uid,
+                    pending_by_user=pending_by_user,
                 )
 
             # Actionable buy/avoid signal push for watchlist (controlled by push_action_advice setting)
@@ -822,22 +830,15 @@ class RadarEngine:
                 group = "买入提示" if w_rule == "action_buy" else "高位提示"
                 title = f"{w_adv['label']} · {_clean_name(label)}"
                 body = f"现价 {quote.price} ({quote.change_pct:+.2f}%) · 标的 {item['symbol']}\n{w_adv['reason']}"
-                delivered, err_text = await self._deliver(
-                    u_settings, title=title, body=body, group=group, level="timeSensitive"
-                )
-                self.store.mark_notified(item["id"], w_rule)
-                self.store.record_history(
-                    kind=group,
-                    title=title,
-                    body=body,
-                    delivered=delivered,
-                    error=err_text,
-                    item_id=item["id"],
-                    symbol=item["symbol"],
-                    name=_clean_name(label),
-                    user_id=item_uid,
-                )
-                triggered += 1
+                pending_by_user.setdefault(item_uid, []).append({
+                    "group": group,
+                    "title": title,
+                    "body": body,
+                    "item_id": item["id"],
+                    "symbol": item["symbol"],
+                    "name": _clean_name(label),
+                    "mark_sent": lambda iid=item["id"], rk=w_rule: self.store.mark_notified(iid, rk),
+                })
 
         # Monitor user holdings (purchased positions): take-profit, stop-loss, trailing-stop, fund 7-day free, high-sell, low-add
         holdings = (
@@ -857,11 +858,12 @@ class RadarEngine:
             respect_holidays=respect_holidays,
             custom_holidays=custom_holidays,
             synced_holidays=synced_holidays,
+            pending_by_user=pending_by_user,
         )
         checked += h_checked
-        triggered += h_triggered
         errors += h_errors
 
+        triggered += await self._flush_pending_alerts(pending_by_user, _get_user_settings)
         self.last_run_at = time.time()
         return {"checked": checked, "triggered": triggered, "errors": errors}
 
@@ -888,7 +890,8 @@ class RadarEngine:
                     u_cache[uid] = self.store.get_settings(self.config.default_bark_url, user_id=uid)
                 return u_cache[uid]
 
-            checked, triggered, errors = await self._refresh_holdings_inner(
+            pending_by_user: dict[int, list[dict]] = {}
+            checked, _h_triggered, errors = await self._refresh_holdings_inner(
                 holdings,
                 quote_cache={},
                 bars_cache={},
@@ -900,8 +903,87 @@ class RadarEngine:
                 respect_holidays=bool(sys_settings.get("respect_holidays", True)),
                 custom_holidays=sys_settings.get("custom_holidays"),
                 synced_holidays=self.store.get_synced_holidays(),
+                pending_by_user=pending_by_user,
             )
+            triggered = await self._flush_pending_alerts(pending_by_user, _get_u)
             return {"checked": checked, "triggered": triggered, "errors": errors}
+
+    async def _flush_pending_alerts(
+        self,
+        pending_by_user: dict[int, list[dict]],
+        get_user_settings,
+        *,
+        max_body_chars: int = 3200,
+    ) -> int:
+        """Deliver queued alerts per user, merging multiple simultaneous alerts into a single Bark push."""
+        total_triggered = 0
+        for uid, items in pending_by_user.items():
+            if not items:
+                continue
+            u_settings = get_user_settings(uid)
+
+            # Split into chunks so Bark payload stays within APNs/Bark size limits
+            chunks: list[list[dict]] = []
+            cur_chunk: list[dict] = []
+            cur_len = 0
+            for entry in items:
+                piece_len = len(entry["title"]) + len(entry["body"]) + 12
+                if cur_chunk and (cur_len + piece_len > max_body_chars):
+                    chunks.append(cur_chunk)
+                    cur_chunk = [entry]
+                    cur_len = piece_len
+                else:
+                    cur_chunk.append(entry)
+                    cur_len += piece_len
+            if cur_chunk:
+                chunks.append(cur_chunk)
+
+            for chunk in chunks:
+                if len(chunk) == 1:
+                    a = chunk[0]
+                    delivered, err_text = await self._deliver(
+                        u_settings,
+                        title=a["title"],
+                        body=a["body"],
+                        group=a["group"],
+                        level="timeSensitive",
+                    )
+                else:
+                    groups = {a["group"] for a in chunk}
+                    if len(groups) == 1:
+                        merged_group = next(iter(groups))
+                        merged_title = f"📢 {merged_group}（共 {len(chunk)} 条）"
+                    else:
+                        merged_group = "合并提醒"
+                        merged_title = f"📢 市场雷达合并提醒（共 {len(chunk)} 条）"
+                    sections = [
+                        f"{idx}. {a['title']}\n{a['body']}"
+                        for idx, a in enumerate(chunk, start=1)
+                    ]
+                    merged_body = "\n\n".join(sections)
+                    delivered, err_text = await self._deliver(
+                        u_settings,
+                        title=merged_title,
+                        body=merged_body,
+                        group=merged_group,
+                        level="timeSensitive",
+                    )
+
+                for a in chunk:
+                    a["mark_sent"]()
+                    self.store.record_history(
+                        kind=a["group"],
+                        title=a["title"],
+                        body=a["body"],
+                        delivered=delivered,
+                        error=err_text,
+                        item_id=a.get("item_id"),
+                        symbol=a.get("symbol", ""),
+                        name=a.get("name", ""),
+                        user_id=uid,
+                    )
+                    total_triggered += 1
+        return total_triggered
 
     async def _refresh_holdings_inner(
         self,
@@ -917,6 +999,7 @@ class RadarEngine:
         respect_holidays: bool,
         custom_holidays,
         synced_holidays,
+        pending_by_user: dict[int, list[dict]] | None = None,
     ) -> tuple[int, int, int]:
         checked = triggered = errors = 0
         for h in holdings:
@@ -1110,26 +1193,45 @@ class RadarEngine:
             for rule_key, group, title, body, cd in h_alerts:
                 if not self.store.can_alert_holding(updated["id"], rule_key, cd):
                     continue
-                delivered, err_text = await self._deliver(
-                    u_settings, title=title, body=body, group=group, level="timeSensitive"
-                )
-                self.store.mark_holding_alerted(updated["id"], rule_key)
-                self.store.record_history(
-                    kind=group,
-                    title=title,
-                    body=body,
-                    delivered=delivered,
-                    error=err_text,
-                    symbol=updated["symbol"],
-                    name=label,
-                    user_id=h_uid,
-                )
+                if pending_by_user is not None:
+                    pending_by_user.setdefault(h_uid, []).append({
+                        "group": group,
+                        "title": title,
+                        "body": body,
+                        "symbol": updated["symbol"],
+                        "name": label,
+                        "mark_sent": lambda hid=updated["id"], rk=rule_key: self.store.mark_holding_alerted(hid, rk),
+                    })
+                else:
+                    delivered, err_text = await self._deliver(
+                        u_settings, title=title, body=body, group=group, level="timeSensitive"
+                    )
+                    self.store.mark_holding_alerted(updated["id"], rule_key)
+                    self.store.record_history(
+                        kind=group,
+                        title=title,
+                        body=body,
+                        delivered=delivered,
+                        error=err_text,
+                        symbol=updated["symbol"],
+                        name=label,
+                        user_id=h_uid,
+                    )
                 triggered += 1
 
         return checked, triggered, errors
 
     async def _run_strategies(
-        self, item, label, quote: Quote, bars, snap, settings, *, user_id: int = 1
+        self,
+        item,
+        label,
+        quote: Quote,
+        bars,
+        snap,
+        settings,
+        *,
+        user_id: int = 1,
+        pending_by_user: dict[int, list[dict]] | None = None,
     ) -> int:
         count = 0
         clean_label = _clean_name(label)
@@ -1157,14 +1259,25 @@ class RadarEngine:
                 title = f"{sig['emoji']} {clean_label} {tpl.name}·{sig['label']}"
                 header = f"{price_line}\n触发：{sig['detail']}" if sig.get("detail") else price_line
                 body = "\n\n".join(x for x in (header, summary_text, tech_block) if x)
-                delivered, err_text = await self._deliver(
-                    settings, title=title, body=body, group="策略信号", level="timeSensitive"
-                )
-                self.store.mark_rule_fired(rule["id"], sig["key"], sig["date"], sig["label"])
-                self.store.record_history(
-                    kind="策略信号", title=title, body=body, delivered=delivered, error=err_text,
-                    item_id=item["id"], symbol=item["symbol"], name=clean_label, user_id=user_id,
-                )
+                if pending_by_user is not None:
+                    pending_by_user.setdefault(user_id, []).append({
+                        "group": "策略信号",
+                        "title": title,
+                        "body": body,
+                        "item_id": item["id"],
+                        "symbol": item["symbol"],
+                        "name": clean_label,
+                        "mark_sent": lambda rid=rule["id"], sk=sig["key"], sd=sig["date"], sl=sig["label"]: self.store.mark_rule_fired(rid, sk, sd, sl),
+                    })
+                else:
+                    delivered, err_text = await self._deliver(
+                        settings, title=title, body=body, group="策略信号", level="timeSensitive"
+                    )
+                    self.store.mark_rule_fired(rule["id"], sig["key"], sig["date"], sig["label"])
+                    self.store.record_history(
+                        kind="策略信号", title=title, body=body, delivered=delivered, error=err_text,
+                        item_id=item["id"], symbol=item["symbol"], name=clean_label, user_id=user_id,
+                    )
                 count += 1
         return count
 
