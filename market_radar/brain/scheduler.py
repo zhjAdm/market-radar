@@ -8,7 +8,7 @@ import time
 from typing import Any, Callable
 
 from ..engine import is_market_open
-from .committee import run_committee_decision
+from .committee import build_decision_context, evaluate_change_gate, run_committee_decision
 from .llm import LLMClient, LLMConfig
 from .store import BrainStore
 
@@ -105,6 +105,7 @@ class BrainScheduler:
         refresh_quotes: bool = True,
         enforce_open_market: bool = False,
         push_bark: bool | None = None,
+        precomputed_context: tuple[dict[str, Any], dict[tuple[str, str], float]] | None = None,
     ) -> dict[str, Any]:
         async with self._lock_for(user_id):
             brain_cfg = self.brain_store.get_config(
@@ -129,6 +130,7 @@ class BrainScheduler:
                     refresh_quotes=refresh_quotes,
                     enforce_open_market=enforce_open_market,
                     push_bark=push_bark,
+                    precomputed_context=precomputed_context,
                 )
             except Exception as exc:
                 if trigger == "scheduled":
@@ -176,11 +178,36 @@ class BrainScheduler:
 
             self.brain_store.mark_auto_run(uid, ts)
             try:
+                context, price_map = await build_decision_context(
+                    radar_store=self.radar_store,
+                    radar_engine=self.radar_engine,
+                    user_id=uid,
+                    brain_cfg=brain_cfg,
+                    refresh_quotes=True,
+                )
+                if price_map:
+                    self.brain_store.refresh_signal_prices(uid, price_map)
+                if not context.get("assets"):
+                    continue
+
+                last_run = self.brain_store.get_latest_succeeded_run(uid)
+                should_run, gate_reason = evaluate_change_gate(
+                    context,
+                    last_run,
+                    min_price_change_pct=float(brain_cfg.get("min_price_change_pct", 1.5)),
+                    heartbeat_minutes=int(brain_cfg.get("heartbeat_minutes", 240)),
+                    now_ts=ts,
+                )
+                if not should_run:
+                    self.brain_store.record_skip(uid, gate_reason, ts)
+                    continue
+
                 await self.run_for_user(
                     uid,
                     trigger="scheduled",
-                    refresh_quotes=True,
+                    refresh_quotes=False,
                     enforce_open_market=True,
+                    precomputed_context=(context, price_map),
                 )
                 triggered_users.append(uid)
             except Exception:

@@ -591,6 +591,87 @@ def format_brain_push(run: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def evaluate_change_gate(
+    current_context: dict[str, Any],
+    last_run: dict[str, Any] | None,
+    *,
+    min_price_change_pct: float = 1.5,
+    heartbeat_minutes: int = 240,
+    now_ts: float | None = None,
+) -> tuple[bool, str]:
+    """Decide whether market/portfolio changed enough since last AI run to justify LLM calls."""
+    if min_price_change_pct <= 0:
+        return True, "异动门控已关闭"
+    if not last_run:
+        return True, "首次自动研判"
+
+    ts = now_ts if now_ts is not None else time.time()
+    last_at = float(last_run.get("created_at") or 0.0)
+    if heartbeat_minutes > 0 and last_at > 0 and (ts - last_at) >= heartbeat_minutes * 60.0:
+        return True, f"距离上次研判已超过 {heartbeat_minutes} 分钟兜底周期"
+
+    prev_ctx = last_run.get("context") or {}
+    prev_assets = {
+        (str(a["symbol"]).upper(), str(a["market"]).lower()): a
+        for a in (prev_ctx.get("assets") or [])
+        if isinstance(a, dict) and a.get("symbol")
+    }
+    cur_assets = {
+        (str(a["symbol"]).upper(), str(a["market"]).lower()): a
+        for a in (current_context.get("assets") or [])
+        if isinstance(a, dict) and a.get("symbol")
+    }
+
+    if set(cur_assets.keys()) != set(prev_assets.keys()):
+        return True, "持仓或自选标的清单发生变化"
+
+    max_abs_move = 0.0
+    max_move_label = ""
+    for key, cur in cur_assets.items():
+        prev = prev_assets[key]
+        name = str(cur.get("name") or cur.get("symbol"))
+
+        # 1. Holding position change (user bought/sold)
+        cur_shares = float((cur.get("holding") or {}).get("shares") or 0.0)
+        prev_shares = float((prev.get("holding") or {}).get("shares") or 0.0)
+        if abs(cur_shares - prev_shares) > 1e-6:
+            return True, f"{name}({cur['symbol']}) 持仓份额发生变化"
+
+        # 2. Price movement vs last AI snapshot
+        cur_px = cur.get("price")
+        prev_px = prev.get("price")
+        if cur_px and prev_px and float(prev_px) > 0:
+            move_pct = (float(cur_px) - float(prev_px)) / float(prev_px) * 100.0
+            abs_move = abs(move_pct)
+            if abs_move > max_abs_move:
+                max_abs_move = abs_move
+                max_move_label = f"{name} {move_pct:+.2f}%"
+            if abs_move >= min_price_change_pct:
+                return True, f"{name}({cur['symbol']}) 价格变动 {move_pct:+.2f}% ≥ 阈值 {min_price_change_pct:.1f}%"
+
+        # 3. Intraday T-trade timing transition
+        cur_t = (cur.get("intraday_t") or {}).get("timing") or ""
+        prev_t = (prev.get("intraday_t") or {}).get("timing") or ""
+        if cur_t and cur_t != prev_t and any(k in cur_t for k in ("低吸", "高抛", "买", "卖")):
+            return True, f"{name}({cur['symbol']}) 触发做T时机变化（{cur_t}）"
+
+        # 4. Technical trend / MACD state switch or large rule score jump
+        cur_ind = cur.get("indicators") or {}
+        prev_ind = prev.get("indicators") or {}
+        if cur_ind.get("trend") and prev_ind.get("trend") and cur_ind["trend"] != prev_ind["trend"]:
+            return True, f"{name}({cur['symbol']}) 均线趋势切换为 {cur_ind['trend']}"
+        if cur_ind.get("macd_state") and prev_ind.get("macd_state") and cur_ind["macd_state"] != prev_ind["macd_state"]:
+            return True, f"{name}({cur['symbol']}) MACD 状态切换为 {cur_ind['macd_state']}"
+
+        cur_score = cur.get("rule_score")
+        prev_score = prev.get("rule_score")
+        if cur_score is not None and prev_score is not None and abs(float(cur_score) - float(prev_score)) >= 15.0:
+            return True, f"{name}({cur['symbol']}) 综合机会分变动 {float(cur_score) - float(prev_score):+.0f} 分"
+
+    detail = f"最大波动 {max_abs_move:.2f}%（{max_move_label}）" if max_move_label else "无显著价格变动"
+    return False, f"{detail} < 阈值 {min_price_change_pct:.1f}%，已跳过调用节省 Token"
+
+
 async def run_committee_decision(
     *,
     llm_client: LLMClient,
@@ -603,16 +684,20 @@ async def run_committee_decision(
     refresh_quotes: bool = True,
     enforce_open_market: bool = False,
     push_bark: bool | None = None,
+    precomputed_context: tuple[dict[str, Any], dict[tuple[str, str], float]] | None = None,
 ) -> dict[str, Any]:
     """Execute full multi-role Investment Committee pipeline, apply guardrails, persist & optionally push."""
     t0 = time.monotonic()
-    context, price_map = await build_decision_context(
-        radar_store=radar_store,
-        radar_engine=radar_engine,
-        user_id=user_id,
-        brain_cfg=brain_cfg,
-        refresh_quotes=refresh_quotes,
-    )
+    if precomputed_context is not None:
+        context, price_map = precomputed_context
+    else:
+        context, price_map = await build_decision_context(
+            radar_store=radar_store,
+            radar_engine=radar_engine,
+            user_id=user_id,
+            brain_cfg=brain_cfg,
+            refresh_quotes=refresh_quotes,
+        )
     if price_map:
         brain_store.refresh_signal_prices(user_id, price_map)
 

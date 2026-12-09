@@ -32,7 +32,12 @@ DEFAULT_BRAIN_CONFIG: dict[str, Any] = {
     "include_holdings": True,
     "include_watchlist": True,
     "custom_prompt": "",
+    "min_price_change_pct": 1.5,
+    "heartbeat_minutes": 240,
     "last_auto_run_at": 0.0,
+    "last_skip_at": 0.0,
+    "last_skip_reason": "",
+    "skipped_count": 0,
 }
 
 
@@ -96,7 +101,12 @@ class BrainStore:
                 include_holdings INTEGER NOT NULL DEFAULT 1,
                 include_watchlist INTEGER NOT NULL DEFAULT 1,
                 custom_prompt TEXT NOT NULL DEFAULT '',
+                min_price_change_pct REAL NOT NULL DEFAULT 1.5,
+                heartbeat_minutes INTEGER NOT NULL DEFAULT 240,
                 last_auto_run_at REAL NOT NULL DEFAULT 0,
+                last_skip_at REAL NOT NULL DEFAULT 0,
+                last_skip_reason TEXT NOT NULL DEFAULT '',
+                skipped_count INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL DEFAULT 0
             );
 
@@ -156,6 +166,24 @@ class BrainStore:
                 ON brain_signals (user_id, symbol, market, created_at DESC);
             """
         )
+        self._migrate_columns()
+
+    def _migrate_columns(self) -> None:
+        cols = {
+            r["name"]
+            for r in self.db.execute("PRAGMA table_info(brain_config)").fetchall()
+        }
+        migrations = [
+            ("min_price_change_pct", "REAL NOT NULL DEFAULT 1.5"),
+            ("heartbeat_minutes", "INTEGER NOT NULL DEFAULT 240"),
+            ("last_skip_at", "REAL NOT NULL DEFAULT 0"),
+            ("last_skip_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("skipped_count", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        with self.db:
+            for col, ddl in migrations:
+                if col not in cols:
+                    self.db.execute(f"ALTER TABLE brain_config ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         self.db.close()
@@ -193,7 +221,12 @@ class BrainStore:
                     "include_holdings": bool(row["include_holdings"]),
                     "include_watchlist": bool(row["include_watchlist"]),
                     "custom_prompt": str(row["custom_prompt"] or ""),
+                    "min_price_change_pct": float(row["min_price_change_pct"]),
+                    "heartbeat_minutes": int(row["heartbeat_minutes"]),
                     "last_auto_run_at": float(row["last_auto_run_at"] or 0.0),
+                    "last_skip_at": float(row["last_skip_at"] or 0.0),
+                    "last_skip_reason": str(row["last_skip_reason"] or ""),
+                    "skipped_count": int(row["skipped_count"] or 0),
                 }
             )
         if not cfg["llm_base_url"] and env_base_url:
@@ -289,6 +322,10 @@ class BrainStore:
             current["include_watchlist"] = bool(payload["include_watchlist"])
         if "custom_prompt" in payload:
             current["custom_prompt"] = str(payload.get("custom_prompt") or "").strip()[:800]
+        if "min_price_change_pct" in payload:
+            current["min_price_change_pct"] = round(_clamp(float(payload["min_price_change_pct"]), 0.0, 20.0), 2)
+        if "heartbeat_minutes" in payload:
+            current["heartbeat_minutes"] = int(_clamp(float(payload["heartbeat_minutes"]), 0, 1440))
 
         now = time.time()
         with self.db:
@@ -298,8 +335,9 @@ class BrainStore:
                     user_id, llm_base_url, llm_api_key, llm_model, llm_temperature, llm_timeout_seconds,
                     auto_enabled, interval_minutes, push_bark, min_confidence,
                     max_single_weight_pct, max_single_action_pct, min_cash_pct, cooldown_minutes,
-                    include_holdings, include_watchlist, custom_prompt, last_auto_run_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    include_holdings, include_watchlist, custom_prompt,
+                    min_price_change_pct, heartbeat_minutes, last_auto_run_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     llm_base_url = excluded.llm_base_url,
                     llm_api_key = excluded.llm_api_key,
@@ -317,6 +355,8 @@ class BrainStore:
                     include_holdings = excluded.include_holdings,
                     include_watchlist = excluded.include_watchlist,
                     custom_prompt = excluded.custom_prompt,
+                    min_price_change_pct = excluded.min_price_change_pct,
+                    heartbeat_minutes = excluded.heartbeat_minutes,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -337,6 +377,8 @@ class BrainStore:
                     1 if current["include_holdings"] else 0,
                     1 if current["include_watchlist"] else 0,
                     current["custom_prompt"],
+                    current["min_price_change_pct"],
+                    current["heartbeat_minutes"],
                     current["last_auto_run_at"],
                     now,
                 ),
@@ -360,6 +402,29 @@ class BrainStore:
                 "UPDATE brain_config SET last_auto_run_at = ? WHERE user_id = ?",
                 (ts if ts is not None else time.time(), int(user_id)),
             )
+
+    def record_skip(self, user_id: int, reason: str, ts: float | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                """
+                UPDATE brain_config
+                SET last_skip_at = ?, last_skip_reason = ?, skipped_count = skipped_count + 1
+                WHERE user_id = ?
+                """,
+                (ts if ts is not None else time.time(), str(reason or "")[:240], int(user_id)),
+            )
+
+    def get_latest_succeeded_run(self, user_id: int = 1) -> dict[str, Any] | None:
+        row = self.db.execute(
+            """
+            SELECT * FROM brain_runs
+            WHERE user_id = ? AND status = 'succeeded'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (int(user_id),),
+        ).fetchone()
+        return self._hydrate_run(row) if row else None
 
     # --- Cooldown & Runs ---
 

@@ -4031,6 +4031,17 @@ function renderBrainConfig() {
   $("brain-cooldown").value = c.cooldown_minutes ?? 120;
   $("brain-temp").value = c.llm_temperature ?? 0.2;
   $("brain-custom-prompt").value = c.custom_prompt || "";
+  if ($("brain-min-chg")) $("brain-min-chg").value = c.min_price_change_pct ?? 1.5;
+  if ($("brain-heartbeat")) $("brain-heartbeat").value = c.heartbeat_minutes ?? 240;
+
+  const sub = $("brain-status-sub");
+  if (sub) {
+    if (c.last_skip_at && c.last_skip_reason) {
+      sub.textContent = `省流门控已累计跳过 ${c.skipped_count || 0} 次无显著异动巡检 · 最近跳过(${fmtTime(c.last_skip_at)})：${c.last_skip_reason}`;
+    } else {
+      sub.textContent = "直连「我的持仓」与全市场「自选监控」：技术面 + 估值面 + 风控官并行研判 → 主席拍板 → 代码层硬风控护栏（盘中无大波动自动跳过省 Token）";
+    }
+  }
 
   const badge = $("brain-cfg-badge");
   if (c.llm_configured) {
@@ -4317,6 +4328,8 @@ $("brain-config-form")?.addEventListener("submit", async (e) => {
       cooldown_minutes: Number($("brain-cooldown").value),
       llm_temperature: Number($("brain-temp").value),
       custom_prompt: $("brain-custom-prompt").value.trim(),
+      min_price_change_pct: Number($("brain-min-chg")?.value ?? 1.5),
+      heartbeat_minutes: Number($("brain-heartbeat")?.value ?? 240),
     };
     await api("/api/brain/config", { method: "POST", body: JSON.stringify(payload) });
     toast("AI 决策大脑配置已保存");

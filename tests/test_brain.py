@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from market_radar.app import create_app
-from market_radar.brain.committee import apply_hard_guardrails
+from market_radar.brain.committee import apply_hard_guardrails, evaluate_change_gate
 from market_radar.brain.llm import LLMClient, LLMConfig, LLMResult, extract_json_object, mask_api_key
 from market_radar.brain.store import BrainStore, evaluate_signal_outcome
 from market_radar.config import Config
@@ -401,3 +401,122 @@ async def test_scheduler_respects_market_hours_and_interval(tmp_path: Path):
         # 5 minutes later -> still within 30-min interval -> skipped
         res_soon = await sched.tick_once(now_ts=1_780_000_300.0, now_dt=mon_dt)
         assert res_soon == []
+
+
+def test_change_gate_skips_flat_market_and_triggers_on_significant_move():
+    base_ctx = {
+        "assets": [
+            {
+                "symbol": "000737",
+                "market": "cn",
+                "name": "北方铜业",
+                "price": 10.00,
+                "holding": {"shares": 2000},
+                "indicators": {"trend": "震荡", "macd_state": "死叉区·零轴下"},
+                "intraday_t": {"timing": "观望"},
+                "rule_score": 50,
+            }
+        ]
+    }
+    last_run = {"created_at": 1_780_000_000.0, "context": base_ctx}
+
+    # 1. Tiny 0.4% move within heartbeat -> SKIP
+    flat_ctx = {
+        "assets": [
+            {**base_ctx["assets"][0], "price": 10.04}
+        ]
+    }
+    ok, reason = evaluate_change_gate(flat_ctx, last_run, min_price_change_pct=1.5, heartbeat_minutes=240, now_ts=1_780_001_800.0)
+    assert ok is False
+    assert "跳过" in reason
+
+    # 2. Price drops -2.0% >= 1.5% -> TRIGGER
+    moved_ctx = {
+        "assets": [
+            {**base_ctx["assets"][0], "price": 9.80}
+        ]
+    }
+    ok2, reason2 = evaluate_change_gate(moved_ctx, last_run, min_price_change_pct=1.5, heartbeat_minutes=240, now_ts=1_780_001_800.0)
+    assert ok2 is True
+    assert "价格变动" in reason2
+
+    # 3. Intraday T-trade timing flips to low-buy -> TRIGGER even with small price move
+    t_ctx = {
+        "assets": [
+            {**base_ctx["assets"][0], "price": 10.02, "intraday_t": {"timing": "触及低吸区间"}}
+        ]
+    }
+    ok3, reason3 = evaluate_change_gate(t_ctx, last_run, min_price_change_pct=1.5, heartbeat_minutes=240, now_ts=1_780_001_800.0)
+    assert ok3 is True
+    assert "做T时机" in reason3
+
+    # 4. Flat market but exceeded 240-min heartbeat -> TRIGGER
+    ok4, reason4 = evaluate_change_gate(flat_ctx, last_run, min_price_change_pct=1.5, heartbeat_minutes=240, now_ts=1_780_000_000.0 + 250 * 60)
+    assert ok4 is True
+    assert "兜底周期" in reason4
+
+
+@pytest.mark.asyncio
+async def test_scheduler_smart_skips_when_market_is_flat(tmp_path: Path):
+    cur_price = {"510300": 3.90}
+
+    async def fake_fetcher(_client, symbol: str, market: str):
+        return Quote(symbol=symbol, market=market, name="沪深300ETF", price=cur_price[symbol], change_pct=0.2, date="2026-06-15")
+
+    async def fake_bars(_client, symbol: str, market: str, days: int):
+        return [Bar(date=f"2026-05-{(i % 28) + 1:02d}", open=3.8, high=4.0, low=3.7, close=3.85, volume=1000) for i in range(40)]
+
+    llm_invocations = 0
+
+    def counting_factory(cfg: LLMConfig) -> LLMClient:
+        nonlocal llm_invocations
+        llm_invocations += 1
+        return FakeLLMClient(cfg)
+
+    app = create_app(
+        Config(data_dir=tmp_path, admin_password=""),
+        fetcher=fake_fetcher,
+        bars_fetcher=fake_bars,
+        llm_client_factory=counting_factory,
+        worker=False,
+    )
+    async with app.router.lifespan_context(app):
+        store = app.state.store
+        bstore: BrainStore = app.state.brain_store
+        sched = app.state.brain_scheduler
+
+        store.create_item({"symbol": "510300", "market": "cn", "name": "沪深300ETF"}, user_id=1)
+        bstore.save_config(
+            {
+                "llm_base_url": "https://api.deepseek.com/v1",
+                "llm_api_key": "sk-test",
+                "llm_model": "deepseek-chat",
+                "auto_enabled": True,
+                "interval_minutes": 30,
+                "min_price_change_pct": 1.5,
+                "heartbeat_minutes": 240,
+                "push_bark": False,
+            },
+            user_id=1,
+        )
+
+        mon_dt = datetime(2026, 6, 15, 10, 30, tzinfo=timezone(timedelta(hours=8)))
+        # First tick -> no previous run -> invokes LLM
+        t1 = 1_780_000_000.0
+        assert await sched.tick_once(now_ts=t1, now_dt=mon_dt) == [1]
+        assert llm_invocations == 1
+
+        # 35 min later, price barely moved (+0.26%) -> smart skipped, 0 LLM calls!
+        cur_price["510300"] = 3.91
+        t2 = t1 + 35 * 60
+        assert await sched.tick_once(now_ts=t2, now_dt=mon_dt) == []
+        assert llm_invocations == 1
+        cfg_after_skip = bstore.get_public_config(1)
+        assert cfg_after_skip["skipped_count"] == 1
+        assert "跳过" in cfg_after_skip["last_skip_reason"]
+
+        # Another 35 min later, price jumps +2.5% -> triggers LLM!
+        cur_price["510300"] = 4.00
+        t3 = t2 + 35 * 60
+        assert await sched.tick_once(now_ts=t3, now_dt=mon_dt) == [1]
+        assert llm_invocations == 2
