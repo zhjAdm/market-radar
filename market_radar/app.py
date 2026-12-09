@@ -16,6 +16,7 @@ import httpx
 
 from . import __version__
 from .backtest import run_backtest
+from .brain import BrainScheduler, BrainStore, build_brain_router
 from .config import Config
 from .engine import RadarEngine, market_status
 from .holidays import fetch_online_holidays, upcoming_holidays
@@ -87,6 +88,7 @@ def create_app(
     fetcher=fetch_quote,
     bars_fetcher=fetch_bars,
     holiday_fetcher=fetch_online_holidays,
+    llm_client_factory=None,
     worker: bool = True,
 ) -> FastAPI:
     config = config or Config.from_env()
@@ -125,17 +127,30 @@ def create_app(
         quant_repo = QuantRepository(config.data_dir / "quant.db")
         app.state.quant_snapshots = quant_snapshots
         app.state.quant_repo = quant_repo
+        brain_store = BrainStore(config.data_dir / "brain.db")
+        brain_scheduler = BrainScheduler(
+            brain_store,
+            store,
+            engine,
+            config,
+            llm_client_factory=llm_client_factory,
+        )
+        app.state.brain_store = brain_store
+        app.state.brain_scheduler = brain_scheduler
         if worker:
             engine.start()
+            brain_scheduler.start()
         try:
             yield
         finally:
+            await brain_scheduler.stop()
             await engine.stop()
             if owned_client:
                 await client.aclose()
             if em_proxy_client is not None:
                 await em_proxy_client.aclose()
                 configure_cn_provider(source="auto", proxy_url="")
+            brain_store.close()
             quant_repo.close()
             store.close()
 
@@ -310,6 +325,8 @@ def create_app(
 
     def _enrich_holdings(holdings: list[dict]) -> list[dict]:
         now_dt = datetime.now(app.state.engine.tz)
+        ai_maps: dict[int, dict] = {}
+        brain_store: BrainStore | None = getattr(app.state, "brain_store", None)
         for h in holdings:
             try:
                 snap = json.loads(h.get("last_indicators") or "{}")
@@ -328,6 +345,13 @@ def create_app(
                 now_dt=now_dt,
             )
             h["open_t_status"] = evaluate_open_t_trades(h, now_dt=now_dt)
+            if brain_store is not None:
+                uid = int(h.get("user_id") or 1)
+                if uid not in ai_maps:
+                    ai_maps[uid] = brain_store.get_latest_actions_map(uid)
+                h["ai_decision"] = ai_maps[uid].get((str(h["symbol"]).upper(), str(h["market"]).lower()))
+            else:
+                h["ai_decision"] = None
             bars_sp = app.state.store.load_bars(h["symbol"], h["market"], limit=24)
             pts = [round(float(b.close), 4) for b in bars_sp if b.close and b.close > 0]
             if h.get("last_price") and float(h["last_price"]) > 0:
@@ -1048,6 +1072,7 @@ def create_app(
             raise HTTPException(400, f"发送简报失败：{exc}") from None
 
     app.include_router(build_quant_router(require_auth))
+    app.include_router(build_brain_router(require_auth))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     def _asset_hash(filename: str) -> str:

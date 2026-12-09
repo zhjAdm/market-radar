@@ -874,19 +874,37 @@ function openModal(item = {}, isNew = true) {
   $("item-modal").showModal();
 }
 
+function closeMobileSidebar() {
+  $("app-sidebar")?.classList.remove("open");
+  if ($("sidebar-backdrop")) $("sidebar-backdrop").hidden = true;
+}
+
+$("btn-mobile-menu")?.addEventListener("click", () => {
+  $("app-sidebar")?.classList.add("open");
+  if ($("sidebar-backdrop")) $("sidebar-backdrop").hidden = false;
+});
+$("btn-close-sidebar")?.addEventListener("click", closeMobileSidebar);
+$("sidebar-backdrop")?.addEventListener("click", closeMobileSidebar);
+
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     const target = btn.dataset.tab;
+    if ($("page-title") && btn.dataset.title) {
+      $("page-title").textContent = btn.dataset.title;
+    }
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.hidden = p.id !== `tab-${target}`;
     });
+    closeMobileSidebar();
     if (target === "discover") {
       loadFundRotation(false);
       loadDiscover(false);
     } else if (target === "quant") {
       loadQuantLab();
+    } else if (target === "brain") {
+      loadBrainOverview();
     }
   });
 });
@@ -2444,6 +2462,49 @@ function renderHoldings() {
       card.appendChild(rl);
     }
 
+    if (h.ai_decision) {
+      const ai = h.ai_decision;
+      const aiBox = document.createElement("div");
+      aiBox.className = `ai-holding-tip${ai.guardrail_status === "blocked" ? " blocked" : ""}`;
+      const head = document.createElement("div");
+      head.className = "ai-holding-tip-head";
+      const title = document.createElement("span");
+      title.className = "ai-holding-tip-title";
+      const confTxt = ai.confidence != null ? ` · 置信${Math.round(Number(ai.confidence) * 100)}%` : "";
+      const gTxt = ai.guardrail_status === "blocked" ? "（风控已拦截）" : (ai.guardrail_status === "adjusted" ? "（风控已修正）" : "");
+      title.textContent = `🧠 AI投委会：${ai.action_label || ai.action}${confTxt}${gTxt}`;
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "ai-holding-tip-link";
+      link.textContent = "查看辩论";
+      link.addEventListener("click", () => {
+        activeBrainRunId = ai.run_id || null;
+        document.querySelector('.tab[data-tab="brain"]')?.click();
+      });
+      head.append(title, link);
+      aiBox.appendChild(head);
+
+      if (ai.t_buy_ref || ai.t_sell_ref) {
+        const tline = document.createElement("div");
+        tline.className = "ai-holding-tip-body";
+        tline.textContent = `⚡ 做T参考：低吸 ${ai.t_buy_ref || "—"} · 高抛 ${ai.t_sell_ref || "—"}`;
+        aiBox.appendChild(tline);
+      }
+      if (ai.reason) {
+        const rline = document.createElement("div");
+        rline.className = "ai-holding-tip-body";
+        rline.textContent = ai.reason;
+        aiBox.appendChild(rline);
+      }
+      if (ai.guardrail_note) {
+        const gline = document.createElement("div");
+        gline.className = ai.guardrail_status === "blocked" ? "item-err" : "item-sub";
+        gline.textContent = `风控：${ai.guardrail_note}`;
+        aiBox.appendChild(gline);
+      }
+      card.appendChild(aiBox);
+    }
+
     if (h.last_error) {
       const err = document.createElement("div");
       err.className = "item-err";
@@ -3915,6 +3976,413 @@ $("holding-t-form")?.addEventListener("submit", async (e) => {
     }
   } catch (err) {
     toast(err.message, true);
+  }
+});
+
+// ================= AI Decision Brain =================
+let brainState = { presets: [], config: {}, performance: {}, runs: [], signals: [] };
+let activeBrainRunId = null;
+
+function _riskLabel(level) {
+  if (level === "high") return "高风险警戒";
+  if (level === "low") return "低风险";
+  return "中性风险";
+}
+
+function _guardrailLabel(st) {
+  if (st === "blocked") return "风控拦截";
+  if (st === "adjusted") return "风控修正";
+  return "风控放行";
+}
+
+function renderBrainPresets() {
+  const wrap = $("brain-preset-chips");
+  if (!wrap) return;
+  wrap.replaceChildren();
+  for (const p of brainState.presets || []) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip";
+    btn.textContent = `${p.name} (${p.model})`;
+    btn.addEventListener("click", () => {
+      $("brain-base-url").value = p.base_url;
+      $("brain-model").value = p.model;
+      toast(`已填入 ${p.name} 预设，请补充 API Key 后保存`);
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function renderBrainConfig() {
+  const c = brainState.config || {};
+  $("brain-base-url").value = c.llm_base_url || "";
+  $("brain-api-key").value = "";
+  $("brain-key-hint").textContent = c.has_api_key ? `（已保存: ${c.llm_api_key_masked}）` : "（未配置）";
+  $("brain-model").value = c.llm_model || "";
+  $("brain-auto-enabled").checked = Boolean(c.auto_enabled);
+  $("brain-interval").value = String(c.interval_minutes || 60);
+  $("brain-push-bark").checked = c.push_bark !== false;
+  $("brain-include-holdings").checked = c.include_holdings !== false;
+  $("brain-include-watchlist").checked = c.include_watchlist !== false;
+  $("brain-min-conf").value = c.min_confidence ?? 0.65;
+  $("brain-max-wt").value = c.max_single_weight_pct ?? 30;
+  $("brain-max-act").value = c.max_single_action_pct ?? 15;
+  $("brain-min-cash").value = c.min_cash_pct ?? 10;
+  $("brain-cooldown").value = c.cooldown_minutes ?? 120;
+  $("brain-temp").value = c.llm_temperature ?? 0.2;
+  $("brain-custom-prompt").value = c.custom_prompt || "";
+
+  const badge = $("brain-cfg-badge");
+  if (c.llm_configured) {
+    badge.textContent = `${c.llm_model}${c.auto_enabled ? ` · 每${c.interval_minutes}分自动巡检` : " · 手动模式"}`;
+  } else {
+    badge.textContent = "未配置大模型";
+    const det = $("brain-config-details");
+    if (det) det.open = true;
+  }
+}
+
+function renderBrainPerformance() {
+  const grid = $("brain-perf-grid");
+  if (!grid) return;
+  const p = brainState.performance || {};
+  const stats = [
+    ["累计研判", `${p.total_runs || 0} 次`],
+    ["追踪信号", `${p.total_signals || 0} 条`],
+    ["方向胜率", p.hit_rate_pct != null ? `${p.hit_rate_pct}% (${p.hit_count}/${p.evaluated_signals})` : "待积累"],
+    ["买入均收益", p.avg_buy_return_pct != null ? `${p.avg_buy_return_pct >= 0 ? "+" : ""}${p.avg_buy_return_pct}%` : "—"],
+    ["卖出均避险", p.avg_sell_avoided_pct != null ? `${p.avg_sell_avoided_pct >= 0 ? "+" : ""}${p.avg_sell_avoided_pct}%` : "—"],
+    ["累计 Token", `${(p.total_tokens || 0).toLocaleString()}`],
+  ];
+  grid.replaceChildren();
+  for (const [label, val] of stats) {
+    const box = document.createElement("div");
+    box.className = "bt-stat";
+    const k = document.createElement("div");
+    k.className = "muted";
+    k.textContent = label;
+    const v = document.createElement("div");
+    v.className = "bt-val";
+    v.textContent = val;
+    box.append(k, v);
+    grid.appendChild(box);
+  }
+}
+
+function renderBrainRunDetail(run) {
+  const card = $("brain-latest-card");
+  if (!card) return;
+  if (!run) {
+    card.hidden = true;
+    return;
+  }
+  activeBrainRunId = run.id;
+  card.hidden = false;
+  $("brain-latest-title").textContent = `投委会决议 #${run.id} · ${run.trigger === "scheduled" ? "盘中自动巡检" : "手动研判"}`;
+  $("brain-latest-meta").textContent = `${fmtTime(run.created_at)} · 模型 ${run.model || "—"} · 耗时 ${((run.latency_ms || 0) / 1000).toFixed(1)}s · ${run.total_tokens || 0} tokens${run.bark_pushed ? " · 已推Bark" : ""}`;
+  $("brain-latest-risk").textContent = `${_riskLabel(run.risk_level)}${run.suggested_max_position_pct != null ? ` · 建议最高仓位 ${run.suggested_max_position_pct}%` : ""}`;
+
+  const mv = $("brain-market-view");
+  mv.textContent = run.status === "failed"
+    ? `本次研判失败：${run.error || "未知错误"}`
+    : (run.market_view || "投委会暂未输出总体研判");
+
+  const gn = $("brain-guardrail-notes");
+  if (run.guardrail_notes && run.guardrail_notes.length) {
+    gn.hidden = false;
+    gn.textContent = `硬风控护栏记录：${run.guardrail_notes.join(" | ")}`;
+  } else {
+    gn.hidden = true;
+  }
+
+  const actionsWrap = $("brain-actions-list");
+  actionsWrap.replaceChildren();
+  const actions = run.final_actions || [];
+  if (!actions.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "本次研判未产出具体调仓指令（整体观望）。";
+    actionsWrap.appendChild(empty);
+  } else {
+    for (const a of actions) {
+      const dir = ["buy", "add"].includes(a.action)
+        ? "buy"
+        : (["sell", "reduce", "take_profit", "stop_loss"].includes(a.action)
+          ? "sell"
+          : (a.action === "t_trade" ? "t_trade" : "hold"));
+      const el = document.createElement("div");
+      el.className = `brain-action-card ${dir}${a.guardrail_status === "blocked" ? " blocked" : ""}`;
+
+      const top = document.createElement("div");
+      top.className = "item-top";
+      const title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = `${a.name || a.symbol} (${a.symbol})`;
+      const tag = document.createElement("span");
+      tag.className = "badge";
+      tag.textContent = `${a.action_label || a.action} · ${_guardrailLabel(a.guardrail_status)}`;
+      top.append(title, tag);
+
+      const meta = document.createElement("div");
+      meta.className = "item-sub";
+      const parts = [
+        `置信度 ${Math.round((a.confidence || 0) * 100)}%`,
+        a.price_at_signal != null ? `参考价 ${a.price_at_signal}` : null,
+        a.suggested_pct != null ? `建议幅度 ${a.suggested_pct}%` : null,
+        a.target_weight_pct != null ? `目标仓位 ${a.target_weight_pct}%` : null,
+      ].filter(Boolean);
+      meta.textContent = parts.join(" · ");
+
+      const reason = document.createElement("div");
+      reason.style.fontSize = "13px";
+      reason.textContent = a.reason || "—";
+
+      el.append(top, meta, reason);
+      if (a.t_buy_ref || a.t_sell_ref) {
+        const tref = document.createElement("div");
+        tref.className = "item-sub";
+        tref.textContent = `⚡ 做T参考：低吸 ${a.t_buy_ref || "—"} · 高抛 ${a.t_sell_ref || "—"}`;
+        el.appendChild(tref);
+      }
+      if (a.stop_loss_ref || a.take_profit_ref) {
+        const refs = document.createElement("div");
+        refs.className = "item-sub";
+        refs.textContent = `止损参考: ${a.stop_loss_ref || "—"} · 止盈参考: ${a.take_profit_ref || "—"}`;
+        el.appendChild(refs);
+      }
+      if (a.guardrail_note) {
+        const note = document.createElement("div");
+        note.className = a.guardrail_status === "blocked" ? "item-err" : "item-sub";
+        note.textContent = `风控说明：${a.guardrail_note}`;
+        el.appendChild(note);
+      }
+      actionsWrap.appendChild(el);
+    }
+  }
+
+  const debate = $("brain-debate-grid");
+  debate.replaceChildren();
+  const experts = [
+    ["技术面分析师", run.technical || {}],
+    ["估值与基本面分析师", run.valuation || {}],
+    ["首席风控官 (CRO)", run.risk || {}],
+  ];
+  for (const [role, obj] of experts) {
+    const box = document.createElement("div");
+    box.className = "brain-expert-card";
+    const h = document.createElement("h3");
+    h.textContent = role;
+    const sum = document.createElement("p");
+    sum.style.margin = "0 0 6px";
+    sum.textContent = obj.summary || "无摘要";
+    box.append(h, sum);
+    if (Array.isArray(obj.warnings) && obj.warnings.length) {
+      const w = document.createElement("div");
+      w.className = "item-err";
+      w.textContent = `风险警示：${obj.warnings.join("；")}`;
+      box.appendChild(w);
+    }
+    if (Array.isArray(obj.veto_symbols) && obj.veto_symbols.length) {
+      const v = document.createElement("div");
+      v.className = "item-err";
+      v.textContent = `一票否决买入：${obj.veto_symbols.map((x) => `${x.symbol}(${x.reason || ""})`).join("；")}`;
+      box.appendChild(v);
+    }
+    if (Array.isArray(obj.picks) && obj.picks.length) {
+      for (const pk of obj.picks.slice(0, 6)) {
+        const line = document.createElement("div");
+        line.className = "item-sub";
+        line.style.marginTop = "4px";
+        line.textContent = `• ${pk.symbol} [${pk.stance || ""}${pk.score != null ? ` ${pk.score}分` : ""}] ${pk.comment || ""}`;
+        box.appendChild(line);
+      }
+    }
+    debate.appendChild(box);
+  }
+}
+
+function renderBrainRunsList() {
+  const wrap = $("brain-runs-list");
+  if (!wrap) return;
+  const runs = brainState.runs || [];
+  $("brain-runs-count").textContent = `共 ${runs.length} 条`;
+  wrap.replaceChildren();
+  if (!runs.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "尚未运行过 AI 投委会研判。配置大模型后点击右上角「立即 AI 研判」即可开始。";
+    wrap.appendChild(p);
+    return;
+  }
+  for (const r of runs) {
+    const row = document.createElement("div");
+    row.className = "hist-row";
+    row.style.cursor = "pointer";
+    const head = document.createElement("div");
+    head.className = "hist-head";
+    const left = document.createElement("strong");
+    left.textContent = `#${r.id} · ${r.trigger === "scheduled" ? "定时巡检" : "手动"} · ${r.actionable_count}条建议 · ${_riskLabel(r.risk_level)}`;
+    const right = document.createElement("span");
+    right.className = "muted";
+    right.textContent = fmtTime(r.created_at);
+    head.append(left, right);
+    const body = document.createElement("div");
+    body.className = "hist-body";
+    body.textContent = r.status === "failed" ? `失败：${r.error}` : (r.market_view || "—");
+    row.append(head, body);
+    row.addEventListener("click", () => {
+      renderBrainRunDetail(r);
+      $("brain-latest-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    wrap.appendChild(row);
+  }
+}
+
+function renderBrainSignals() {
+  const wrap = $("brain-signals-wrap");
+  if (!wrap) return;
+  const sigs = brainState.signals || [];
+  $("brain-signals-count").textContent = `最近 ${sigs.length} 条`;
+  wrap.replaceChildren();
+  if (!sigs.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "暂无可追踪的买卖信号。";
+    wrap.appendChild(p);
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "brain-table";
+  table.innerHTML = "<thead><tr><th>时间</th><th>标的</th><th>动作</th><th>置信度</th><th>风控</th><th>发出价</th><th>最新价</th><th>涨跌幅</th><th>方向复盘</th></tr></thead>";
+  const tbody = document.createElement("tbody");
+  for (const s of sigs) {
+    const tr = document.createElement("tr");
+    const retTxt = s.return_pct != null ? `${s.return_pct >= 0 ? "+" : ""}${s.return_pct}%` : "—";
+    const hitTxt = s.is_hit === 1 ? "✅ 命中" : (s.is_hit === 0 ? "❌ 反向" : "—");
+    const cells = [
+      fmtTime(s.created_at),
+      `${s.name || s.symbol} (${s.symbol})`,
+      s.action,
+      `${Math.round((s.confidence || 0) * 100)}%`,
+      _guardrailLabel(s.guardrail_status),
+      s.price_at_signal != null ? String(s.price_at_signal) : "—",
+      s.latest_price != null ? String(s.latest_price) : "—",
+      retTxt,
+      hitTxt,
+    ];
+    for (const c of cells) {
+      const td = document.createElement("td");
+      td.textContent = c;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+}
+
+async function loadBrainOverview() {
+  try {
+    brainState = await api("/api/brain/overview");
+    renderBrainPresets();
+    renderBrainConfig();
+    renderBrainPerformance();
+    renderBrainRunsList();
+    renderBrainSignals();
+    const active = (brainState.runs || []).find((r) => r.id === activeBrainRunId) || (brainState.runs || [])[0] || null;
+    renderBrainRunDetail(active);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+$("brain-config-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("btn-brain-save-cfg");
+  btn.disabled = true;
+  try {
+    const payload = {
+      llm_base_url: $("brain-base-url").value.trim(),
+      llm_api_key: $("brain-api-key").value.trim(),
+      llm_model: $("brain-model").value.trim(),
+      auto_enabled: $("brain-auto-enabled").checked,
+      interval_minutes: Number($("brain-interval").value),
+      push_bark: $("brain-push-bark").checked,
+      include_holdings: $("brain-include-holdings").checked,
+      include_watchlist: $("brain-include-watchlist").checked,
+      min_confidence: Number($("brain-min-conf").value),
+      max_single_weight_pct: Number($("brain-max-wt").value),
+      max_single_action_pct: Number($("brain-max-act").value),
+      min_cash_pct: Number($("brain-min-cash").value),
+      cooldown_minutes: Number($("brain-cooldown").value),
+      llm_temperature: Number($("brain-temp").value),
+      custom_prompt: $("brain-custom-prompt").value.trim(),
+    };
+    await api("/api/brain/config", { method: "POST", body: JSON.stringify(payload) });
+    toast("AI 决策大脑配置已保存");
+    await loadBrainOverview();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-brain-test-llm")?.addEventListener("click", async () => {
+  const btn = $("btn-brain-test-llm");
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  try {
+    const res = await api("/api/brain/test-llm", {
+      method: "POST",
+      body: JSON.stringify({
+        llm_base_url: $("brain-base-url").value.trim(),
+        llm_api_key: $("brain-api-key").value.trim(),
+        llm_model: $("brain-model").value.trim(),
+      }),
+    });
+    toast(`连接成功：${res.model} (${res.latency_ms}ms)`);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "测试大模型连通性";
+  }
+});
+
+$("btn-brain-run")?.addEventListener("click", async () => {
+  const btn = $("btn-brain-run");
+  btn.disabled = true;
+  btn.textContent = "投委会研判中…";
+  try {
+    const res = await api("/api/brain/run", {
+      method: "POST",
+      body: JSON.stringify({ refresh_quotes: true }),
+    });
+    activeBrainRunId = res.run?.id || null;
+    toast(`投委会研判完成：产出 ${res.run?.actionable_count || 0} 条通过风控的建议`);
+    await loadBrainOverview();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "立即 AI 研判";
+  }
+});
+
+$("btn-brain-refresh-outcomes")?.addEventListener("click", async () => {
+  const btn = $("btn-brain-refresh-outcomes");
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
+  try {
+    const res = await api("/api/brain/refresh-outcomes", { method: "POST" });
+    toast(`已刷新 ${res.updated || 0} 条信号的最新价格与胜率`);
+    await loadBrainOverview();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "刷新胜率追踪";
   }
 });
 

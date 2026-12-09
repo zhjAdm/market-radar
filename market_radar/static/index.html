@@ -11,48 +11,106 @@
 
   <main id="login-view" class="login-wrap" hidden>
     <section class="card login-card">
-      <h1>Market Radar</h1>
-      <p class="muted">行情与估值 Bark 推送管理台</p>
+      <div class="brand-lockup" style="margin-bottom: 12px;">
+        <span class="brand-mark" aria-hidden="true">◎</span>
+        <div>
+          <h1>Market Radar</h1>
+          <p class="muted">全市场行情 · 量化研究 · AI 投委会</p>
+        </div>
+      </div>
       <form id="login-form">
         <label for="login-username">用户名</label>
         <input id="login-username" type="text" value="admin" placeholder="输入用户名（默认 admin）" autocomplete="username" required>
         <label for="login-password">密码</label>
         <input id="login-password" type="password" placeholder="输入登录密码" autocomplete="current-password" required>
-        <button type="submit" class="btn primary full">登录</button>
+        <button type="submit" class="btn primary full">进入工作台</button>
       </form>
     </section>
   </main>
 
-  <div id="app-view" class="shell" hidden>
-    <header class="topbar">
-      <div>
-        <h1>Market Radar</h1>
-        <p id="status-line" class="muted">正在加载…</p>
+  <div id="app-view" class="app-shell" hidden>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+    <aside id="app-sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">◎</span>
+          <div>
+            <div class="brand-name">Market Radar</div>
+            <div class="brand-sub">投研与决策工作台</div>
+          </div>
+        </div>
+        <button id="btn-close-sidebar" class="btn ghost sm mobile-only" type="button" aria-label="关闭导航">✕</button>
       </div>
-      <div class="top-actions">
-        <select id="auto-refresh-select" class="btn" title="定时自动拉取最新实时行情（切后台自动暂停）" style="padding: 7px 10px;">
-          <option value="0">自动刷新：关</option>
-          <option value="15">每15秒刷新</option>
-          <option value="30">每30秒刷新</option>
-          <option value="60">每60秒刷新</option>
-        </select>
-        <button id="btn-refresh" class="btn primary" type="button">刷新行情</button>
-        <button id="btn-digest" class="btn" type="button">发简报</button>
-        <button id="btn-password" class="btn ghost" type="button">改密码</button>
-        <button id="btn-logout" class="btn ghost" type="button" hidden>退出</button>
-      </div>
-    </header>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="holdings" type="button">我的持仓</button>
-      <button class="tab" data-tab="live" type="button">实时行情</button>
-      <button class="tab" data-tab="watchlist" type="button">自选监控</button>
-      <button class="tab" data-tab="discover" type="button">发现新机会</button>
-      <button class="tab" data-tab="settings" type="button">Bark 与推送</button>
-      <button class="tab" data-tab="history" type="button">推送历史</button>
-      <button class="tab" data-tab="quant" type="button">量化回测</button>
-      <button id="tab-btn-users" class="tab" data-tab="users" type="button" hidden>用户管理</button>
-    </nav>
+      <nav class="nav-groups" role="tablist">
+        <div class="nav-group">
+          <div class="nav-group-label">行情与资产</div>
+          <button class="tab active" data-tab="holdings" data-title="我的持仓" type="button">
+            <span class="nav-ico" aria-hidden="true">💼</span><span>我的持仓</span>
+          </button>
+          <button class="tab" data-tab="live" data-title="实时行情" type="button">
+            <span class="nav-ico" aria-hidden="true">⚡</span><span>实时行情</span>
+          </button>
+          <button class="tab" data-tab="watchlist" data-title="自选监控" type="button">
+            <span class="nav-ico" aria-hidden="true">👁</span><span>自选监控</span>
+          </button>
+          <button class="tab" data-tab="discover" data-title="发现新机会" type="button">
+            <span class="nav-ico" aria-hidden="true">🧭</span><span>发现新机会</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">智能与量化</div>
+          <button class="tab" data-tab="brain" data-title="AI 决策大脑" type="button">
+            <span class="nav-ico" aria-hidden="true">🧠</span><span>AI 决策大脑</span><span class="nav-pill">AI</span>
+          </button>
+          <button class="tab" data-tab="quant" data-title="量化回测" type="button">
+            <span class="nav-ico" aria-hidden="true">📊</span><span>量化回测</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">系统与推送</div>
+          <button class="tab" data-tab="settings" data-title="Bark 与推送" type="button">
+            <span class="nav-ico" aria-hidden="true">🔔</span><span>Bark 与推送</span>
+          </button>
+          <button class="tab" data-tab="history" data-title="推送历史" type="button">
+            <span class="nav-ico" aria-hidden="true">🕘</span><span>推送历史</span>
+          </button>
+          <button id="tab-btn-users" class="tab" data-tab="users" data-title="用户管理" type="button" hidden>
+            <span class="nav-ico" aria-hidden="true">👥</span><span>用户管理</span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <button id="btn-password" class="btn ghost sm" type="button">修改密码</button>
+        <button id="btn-logout" class="btn ghost sm" type="button" hidden>退出登录</button>
+      </div>
+    </aside>
+
+    <div class="workspace-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-mobile-menu" class="btn sm mobile-only" type="button" aria-label="打开菜单">☰</button>
+          <div class="topbar-title-wrap">
+            <h1 id="page-title">我的持仓</h1>
+            <p id="status-line" class="status-pill">正在加载…</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <select id="auto-refresh-select" class="btn sm" title="定时自动拉取最新实时行情（切后台自动暂停）">
+            <option value="0">自动刷新：关</option>
+            <option value="15">每15秒刷新</option>
+            <option value="30">每30秒刷新</option>
+            <option value="60">每60秒刷新</option>
+          </select>
+          <button id="btn-refresh" class="btn primary sm" type="button">刷新行情</button>
+          <button id="btn-digest" class="btn sm" type="button">发简报</button>
+        </div>
+      </header>
+
+      <main class="workspace-content">
 
     <section id="tab-holdings" class="tab-panel">
       <div class="card">
@@ -421,6 +479,148 @@
       </div>
     </section>
 
+    <section id="tab-brain" class="tab-panel" hidden>
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>AI 决策大脑 · 多角色投委会</h2>
+            <p id="brain-status-sub" class="muted">直连「我的持仓」与全市场「自选监控」：技术面 + 估值面 + 风控官并行研判 → 主席拍板 → 代码层硬风控护栏</p>
+          </div>
+          <div class="top-actions">
+            <button id="btn-brain-run" class="btn primary" type="button">立即 AI 研判</button>
+            <button id="btn-brain-refresh-outcomes" class="btn" type="button">刷新胜率追踪</button>
+          </div>
+        </div>
+        <div id="brain-perf-grid" class="bt-summary"></div>
+      </div>
+
+      <details id="brain-config-details" class="card">
+        <summary class="brain-summary-toggle">
+          <span>大模型接入、盘中周期巡检与硬风控设置</span>
+          <span id="brain-cfg-badge" class="badge">未配置</span>
+        </summary>
+        <form id="brain-config-form" class="form-stack" style="margin-top: 12px;">
+          <div>
+            <div class="muted" style="margin-bottom: 6px;">快捷预设（OpenAI 兼容协议）</div>
+            <div id="brain-preset-chips" class="chips"></div>
+          </div>
+          <div class="row-3">
+            <label>
+              Base URL
+              <input id="brain-base-url" type="url" placeholder="https://api.deepseek.com/v1">
+            </label>
+            <label>
+              API Key <span id="brain-key-hint" class="muted" style="font-weight: 400;"></span>
+              <input id="brain-api-key" type="password" placeholder="留空保持已保存的 Key" autocomplete="off">
+            </label>
+            <label>
+              模型名称
+              <input id="brain-model" type="text" placeholder="deepseek-chat / qwen-plus / gemini-2.5-flash">
+            </label>
+          </div>
+          <div class="row-3">
+            <label class="check">
+              <input id="brain-auto-enabled" type="checkbox">
+              <span>开启盘中周期自动巡检（休市自动跳过）</span>
+            </label>
+            <label>
+              巡检周期（分钟）
+              <select id="brain-interval">
+                <option value="15">每 15 分钟</option>
+                <option value="30">每 30 分钟</option>
+                <option value="60">每 60 分钟</option>
+                <option value="120">每 2 小时</option>
+                <option value="240">每 4 小时</option>
+              </select>
+            </label>
+            <label class="check">
+              <input id="brain-push-bark" type="checkbox">
+              <span>有明确买卖建议时推送 Bark</span>
+            </label>
+          </div>
+          <div class="row-2">
+            <label class="check">
+              <input id="brain-include-holdings" type="checkbox" checked>
+              <span>纳入「我的持仓」真实仓位与成本</span>
+            </label>
+            <label class="check">
+              <input id="brain-include-watchlist" type="checkbox" checked>
+              <span>纳入「自选监控」全市场观察池</span>
+            </label>
+          </div>
+          <div class="row-3">
+            <label>
+              最低置信度门槛（0.30~0.95）
+              <input id="brain-min-conf" type="number" step="0.05" min="0.3" max="0.95" value="0.65">
+            </label>
+            <label>
+              单标的仓位上限（%）
+              <input id="brain-max-wt" type="number" step="1" min="5" max="100" value="30">
+            </label>
+            <label>
+              单次调仓幅度上限（%）
+              <input id="brain-max-act" type="number" step="1" min="1" max="100" value="15">
+            </label>
+          </div>
+          <div class="row-3">
+            <label>
+              最低留存现金比例（%）
+              <input id="brain-min-cash" type="number" step="1" min="0" max="80" value="10">
+            </label>
+            <label>
+              同标的同方向冷却期（分钟）
+              <input id="brain-cooldown" type="number" step="10" min="0" max="1440" value="120">
+            </label>
+            <label>
+              推理温度（0~1）
+              <input id="brain-temp" type="number" step="0.05" min="0" max="1" value="0.2">
+            </label>
+          </div>
+          <label>
+            个人投资风格与偏好（可选，会注入投委会主席提示词）
+            <textarea id="brain-custom-prompt" rows="2" placeholder="例如：偏稳健均衡，不追高位题材，优先关注宽基、红利和优质跨市场ETF，单笔亏损超8%严格提醒止损"></textarea>
+          </label>
+          <div class="actions">
+            <button id="btn-brain-save-cfg" type="submit" class="btn primary">保存大脑配置</button>
+            <button id="btn-brain-test-llm" type="button" class="btn">测试大模型连通性</button>
+          </div>
+        </form>
+      </details>
+
+      <div id="brain-latest-card" class="card" hidden>
+        <div class="section-head">
+          <div>
+            <h2 id="brain-latest-title">最新投委会决议</h2>
+            <p id="brain-latest-meta" class="muted"></p>
+          </div>
+          <span id="brain-latest-risk" class="badge"></span>
+        </div>
+        <div id="brain-market-view" class="rec-box neutral" style="margin-bottom: 12px;"></div>
+        <div id="brain-guardrail-notes" class="rec-box warn" hidden style="margin-bottom: 12px;"></div>
+        <div id="brain-actions-list" class="brain-actions-grid"></div>
+        <details style="margin-top: 12px;">
+          <summary class="brain-summary-toggle" style="font-size: 13px;">展开查看三方专家辩论明细（技术面 / 估值面 / 风控官）</summary>
+          <div id="brain-debate-grid" class="brain-debate-grid" style="margin-top: 10px;"></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>历史研判记录</h2>
+          <span id="brain-runs-count" class="muted"></span>
+        </div>
+        <div id="brain-runs-list" class="history-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>决策事后胜率追踪（对比发出价与最新价）</h2>
+          <span id="brain-signals-count" class="muted"></span>
+        </div>
+        <div id="brain-signals-wrap" style="overflow-x: auto;"></div>
+      </div>
+    </section>
+
     <section id="tab-settings" class="tab-panel" hidden>
       <form id="settings-form" class="card form-stack">
         <h2>iPhone Bark 推送设置</h2>
@@ -558,6 +758,8 @@
         <div id="users-list" class="rule-list"></div>
       </div>
     </section>
+      </main>
+    </div>
   </div>
 
   <dialog id="item-modal" class="modal">

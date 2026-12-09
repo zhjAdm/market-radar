@@ -18,6 +18,9 @@ class Config:
     timezone_offset_hours: int = 8
     cn_data_source: str = "auto"  # "auto" | "tencent" | "eastmoney"
     cn_http_proxy: str = ""  # optional HTTP proxy used ONLY for eastmoney/tiantian domains
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
 
     def __post_init__(self):
         self.data_dir = Path(self.data_dir)
@@ -25,6 +28,9 @@ class Config:
         src = (self.cn_data_source or "auto").strip().lower()
         self.cn_data_source = src if src in ("auto", "tencent", "eastmoney") else "auto"
         self.cn_http_proxy = (self.cn_http_proxy or "").strip()
+        self.llm_base_url = (self.llm_base_url or "").strip().rstrip("/")
+        self.llm_api_key = (self.llm_api_key or "").strip()
+        self.llm_model = (self.llm_model or "").strip()
         if not self.session_secret:
             self.session_secret = self._load_or_create_secret()
 
@@ -59,4 +65,7 @@ class Config:
             timezone_offset_hours=int(os.environ.get("TZ_OFFSET_HOURS", "8")),
             cn_data_source=os.environ.get("CN_DATA_SOURCE", "auto").strip(),
             cn_http_proxy=os.environ.get("CN_HTTP_PROXY", "").strip(),
+            llm_base_url=os.environ.get("LLM_BASE_URL", "").strip(),
+            llm_api_key=os.environ.get("LLM_API_KEY", "").strip(),
+            llm_model=os.environ.get("LLM_MODEL", "").strip(),
         )
