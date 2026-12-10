@@ -340,6 +340,55 @@ body {
   gap: 14px;
 }
 
+.grouped-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.asset-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.asset-group-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--primary);
+  border-radius: 12px;
+  box-shadow: var(--shadow-xs);
+}
+
+.asset-group-head.fund {
+  border-left-color: #d97706;
+}
+
+.asset-group-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.asset-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .item-card {
   background: var(--card);
   border: 1px solid var(--border);

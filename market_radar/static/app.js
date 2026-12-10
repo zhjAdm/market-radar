@@ -6,6 +6,8 @@ let fundRotState = { scanned_at: 0, universe_size: 0, defensive_mode: false, adv
 let discoverCategory = "all";
 let discoverOnlyNew = true;
 let watchlistSort = "default";
+let holdingsAssetFilter = "all"; // "all" | "stock" | "fund"
+let watchlistAssetFilter = "all"; // "all" | "stock" | "fund"
 let toastTimer = null;
 
 function toast(msg, isError = false) {
@@ -148,7 +150,32 @@ function renderItems() {
   renderWatchlistBar();
   const list = $("items-list");
   list.replaceChildren();
-  if (!state.items.length) {
+  const allItems = sortedItems();
+  const stockItems = allItems.filter((it) => it.market !== "fund");
+  const fundItems = allItems.filter((it) => it.market === "fund");
+
+  const filterBar = $("watchlist-filter-bar");
+  if (filterBar) {
+    filterBar.replaceChildren();
+    const opts = [
+      ["all", `全部 (${allItems.length})`],
+      ["stock", `📈 股票/ETF (${stockItems.length})`],
+      ["fund", `🏦 场外基金 (${fundItems.length})`],
+    ];
+    for (const [key, label] of opts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = watchlistAssetFilter === key ? "chip active" : "chip";
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        watchlistAssetFilter = key;
+        renderItems();
+      });
+      filterBar.appendChild(btn);
+    }
+  }
+
+  if (!allItems.length) {
     const empty = document.createElement("div");
     empty.className = "card muted";
     empty.textContent = "还没有自选标的，可以点上方常用标的快速添加，或点「+ 自定义标的」。";
@@ -156,7 +183,41 @@ function renderItems() {
     return;
   }
 
-  for (const item of sortedItems()) {
+  const groups = [];
+  if (watchlistAssetFilter !== "fund" && stockItems.length) {
+    groups.push({ key: "stock", title: "📈 股票与场内 ETF", items: stockItems });
+  }
+  if (watchlistAssetFilter !== "stock" && fundItems.length) {
+    groups.push({ key: "fund", title: "🏦 场外公募基金", items: fundItems });
+  }
+  if (!groups.length) {
+    const empty = document.createElement("div");
+    empty.className = "card muted";
+    empty.textContent = watchlistAssetFilter === "fund" ? "当前没有场外基金自选标的。" : "当前没有股票 / 场内 ETF 自选标的。";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const g of groups) {
+    const sec = document.createElement("div");
+    sec.className = "asset-group";
+    const head = document.createElement("div");
+    head.className = g.key === "fund" ? "asset-group-head fund" : "asset-group-head";
+    const title = document.createElement("div");
+    title.className = "asset-group-title";
+    title.textContent = `${g.title}（${g.items.length}只）`;
+    head.appendChild(title);
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const item of g.items) {
+      grid.appendChild(_buildWatchlistCard(item));
+    }
+    sec.append(head, grid);
+    list.appendChild(sec);
+  }
+}
+
+function _buildWatchlistCard(item) {
     const card = document.createElement("article");
     card.className = item.enabled ? "item-card" : "item-card disabled";
 
@@ -291,8 +352,7 @@ function renderItems() {
     foot.append(ts, btns);
     card.appendChild(foot);
 
-    list.appendChild(card);
-  }
+    return card;
 }
 
 function renderSettings() {
@@ -1200,6 +1260,9 @@ function parseJSON(text) {
 
 function renderIntradayTStrip(it) {
   if (!it) return null;
+  const buyRange = it.t_buy_range || (it.t_buy_price != null ? `≤${it.t_buy_price}` : "—");
+  const sellRange = it.t_sell_range || (it.t_sell_price != null ? `≥${it.t_sell_price}` : "—");
+  const buybackTxt = it.t_buyback_target != null ? ` · 接回目标价 ${it.t_buyback_target}` : "";
   const pivotTip =
     it.pivot_s1 && it.pivot_r1
       ? `（Pivot 支撑 S1: ${it.pivot_s1} / 压力 R1: ${it.pivot_r1}）`
@@ -1210,7 +1273,7 @@ function renderIntradayTStrip(it) {
     box.title = `${it.reason}${pivotTip}`;
     const hd = document.createElement("div");
     hd.className = "rec-score";
-    hd.textContent = `${it.label}（${it.anchor_source} ${it.anchor_price} · ${it.vwap_dev_pct >= 0 ? "+" : ""}${it.vwap_dev_pct}%）`;
+    hd.textContent = `${it.label}（${it.anchor_source} ${it.anchor_price} · ${it.vwap_dev_pct >= 0 ? "+" : ""}${it.vwap_dev_pct}%）· 买入区间 ${buyRange} · 卖出区间 ${sellRange}${buybackTxt}`;
     const sub = document.createElement("div");
     sub.className = "rec-summary";
     sub.textContent = it.reason;
@@ -1223,7 +1286,7 @@ function renderIntradayTStrip(it) {
   if (it.signal === "unsuitable") {
     line.textContent = it.label;
   } else {
-    line.textContent = `${it.label} · ${it.anchor_source} ${it.anchor_price} · 低吸 ≤${it.t_buy_price} · 高抛 ≥${it.t_sell_price}`;
+    line.textContent = `${it.label} · ${it.anchor_source} ${it.anchor_price} · 买入区间 ${buyRange} · 卖出区间 ${sellRange}${buybackTxt}`;
   }
   return line;
 }
@@ -1323,13 +1386,26 @@ function templateByKey(key) {
 
 function openStrategy(item) {
   strategyItem = item;
-  $("strategy-title").textContent = `策略规则与回测 · ${item.name || item.symbol}`;
+  const isFund = item.market === "fund";
+  const scopeTag = isFund ? "场外公募基金策略" : "股票 / 场内 ETF 策略";
+  $("strategy-title").textContent = `策略规则与回测 · ${item.name || item.symbol}（${scopeTag}）`;
   const sel = $("rule-template");
   sel.replaceChildren();
-  for (const t of state.templates || []) {
+  const templates = (state.templates || []).filter((t) => {
+    const scope = t.asset_scope || "all";
+    return isFund ? scope !== "exchange" : scope !== "fund";
+  });
+  templates.sort((a, b) => {
+    const pref = isFund ? "fund" : "exchange";
+    return ((a.asset_scope === pref ? 0 : 1) - (b.asset_scope === pref ? 0 : 1));
+  });
+  for (const t of templates) {
     const opt = document.createElement("option");
     opt.value = t.key;
-    opt.textContent = `【${t.category}】${t.name}`;
+    const star = (isFund && t.asset_scope === "fund")
+      ? "⭐ 基金专用 · "
+      : (!isFund && t.asset_scope === "exchange" ? "⚡ 场内专用 · " : "");
+    opt.textContent = `${star}【${t.category}】${t.name}`;
     sel.appendChild(opt);
   }
   resetRuleForm();
@@ -2269,19 +2345,79 @@ $("btn-run-factor-lab")?.addEventListener("click", async () => {
 
 // --- My Holdings (Purchased Positions Monitoring) ---
 
+function _calcHoldingsSubtotal(items) {
+  let cost = 0;
+  let val = 0;
+  let valCost = 0;
+  let hasVal = false;
+  for (const h of items) {
+    const c = Number(h.cost_amount || 0);
+    cost += c;
+    if (h.market_value != null) {
+      val += Number(h.market_value);
+      valCost += c;
+      hasVal = true;
+    }
+  }
+  const pnl = hasVal ? val - valCost : null;
+  const pnlPct = hasVal && valCost > 0 ? (pnl / valCost) * 100 : null;
+  return { cost, val: hasVal ? val : null, pnl, pnlPct };
+}
+
 function renderHoldings() {
   const sumEl = $("holdings-summary");
   const list = $("holdings-list");
   if (!sumEl || !list) return;
 
   const holdings = state.holdings || [];
-  const s = state.holdings_summary || {};
+  const active = holdings.filter((h) => Number(h.shares || 0) > 0);
+  const stockHoldings = active.filter((h) => h.market !== "fund");
+  const fundHoldings = active.filter((h) => h.market === "fund");
+
+  const filterBar = $("holdings-filter-bar");
+  if (filterBar) {
+    filterBar.replaceChildren();
+    const opts = [
+      ["all", `全部 (${active.length})`],
+      ["stock", `📈 股票与场内ETF (${stockHoldings.length})`],
+      ["fund", `🏦 场外公募基金 (${fundHoldings.length})`],
+    ];
+    for (const [key, label] of opts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = holdingsAssetFilter === key ? "chip active" : "chip";
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        holdingsAssetFilter = key;
+        renderHoldings();
+      });
+      filterBar.appendChild(btn);
+    }
+  }
+
+  const visibleItems = holdingsAssetFilter === "stock"
+    ? stockHoldings
+    : (holdingsAssetFilter === "fund" ? fundHoldings : active);
+  const subStats = _calcHoldingsSubtotal(visibleItems);
+  const s = holdingsAssetFilter === "all"
+    ? (state.holdings_summary || {})
+    : {
+        active_count: visibleItems.length,
+        total_cost: subStats.cost,
+        total_value: subStats.val,
+        total_pnl: subStats.pnl,
+        total_pnl_pct: subStats.pnlPct,
+      };
+  const scopeLabel = holdingsAssetFilter === "stock"
+    ? "股票/ETF"
+    : (holdingsAssetFilter === "fund" ? "场外基金" : "全部持仓");
+
   sumEl.replaceChildren();
   sumEl.append(
-    statBox("持仓总成本", s.total_cost != null ? `¥${Number(s.total_cost).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}` : "¥0.00", `持有 ${s.active_count ?? 0} 只标的`),
-    statBox("当前总市值", s.total_value != null ? `¥${Number(s.total_value).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}` : "—", "实时行情/净值估值"),
+    statBox(`${scopeLabel}总成本`, s.total_cost != null ? `¥${Number(s.total_cost).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}` : "¥0.00", `持有 ${s.active_count ?? 0} 只标的`),
+    statBox(`${scopeLabel}当前市值`, s.total_value != null ? `¥${Number(s.total_value).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}` : "—", holdingsAssetFilter === "fund" ? "场外净值估算" : "实时行情/净值估值"),
     statBox(
-      "总浮盈亏",
+      `${scopeLabel}浮盈亏`,
       s.total_pnl != null ? `${s.total_pnl >= 0 ? "+" : ""}¥${Number(s.total_pnl).toLocaleString("zh-CN", { minimumFractionDigits: 2 })}` : "—",
       s.total_pnl_pct != null ? `收益率 ${fmtPct(s.total_pnl_pct)}` : "刷新行情后显示",
       pctClass(s.total_pnl_pct),
@@ -2289,7 +2425,6 @@ function renderHoldings() {
   );
 
   list.replaceChildren();
-  const active = holdings.filter((h) => Number(h.shares || 0) > 0);
   if (!active.length) {
     const empty = document.createElement("div");
     empty.className = "card muted";
@@ -2298,7 +2433,58 @@ function renderHoldings() {
     return;
   }
 
-  for (const h of active) {
+  const groups = [];
+  if (holdingsAssetFilter !== "fund" && stockHoldings.length) {
+    groups.push({ key: "stock", title: "📈 股票与场内 ETF", items: stockHoldings });
+  }
+  if (holdingsAssetFilter !== "stock" && fundHoldings.length) {
+    groups.push({ key: "fund", title: "🏦 场外公募基金", items: fundHoldings });
+  }
+  if (!groups.length) {
+    const empty = document.createElement("div");
+    empty.className = "card muted";
+    empty.textContent = holdingsAssetFilter === "fund" ? "当前没有场外公募基金持仓。" : "当前没有股票 / 场内 ETF 持仓。";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const g of groups) {
+    const sec = document.createElement("div");
+    sec.className = "asset-group";
+    const head = document.createElement("div");
+    head.className = g.key === "fund" ? "asset-group-head fund" : "asset-group-head";
+
+    const title = document.createElement("div");
+    title.className = "asset-group-title";
+    title.textContent = `${g.title}（${g.items.length}只）`;
+
+    const st = _calcHoldingsSubtotal(g.items);
+    const meta = document.createElement("div");
+    meta.className = "asset-group-meta";
+    const costSpan = document.createElement("span");
+    costSpan.textContent = `成本 ¥${st.cost.toLocaleString("zh-CN", { minimumFractionDigits: 2 })}`;
+    const valSpan = document.createElement("span");
+    valSpan.textContent = `市值 ${st.val != null ? "¥" + st.val.toLocaleString("zh-CN", { minimumFractionDigits: 2 }) : "—"}`;
+    const pnlSpan = document.createElement("span");
+    pnlSpan.className = pctClass(st.pnlPct);
+    pnlSpan.style.fontWeight = "600";
+    pnlSpan.textContent = st.pnl != null
+      ? `盈亏 ${st.pnl >= 0 ? "+" : ""}¥${st.pnl.toLocaleString("zh-CN", { minimumFractionDigits: 2 })} (${fmtPct(st.pnlPct)})`
+      : "盈亏 —";
+    meta.append(costSpan, valSpan, pnlSpan);
+
+    head.append(title, meta);
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const h of g.items) {
+      grid.appendChild(_buildHoldingCard(h));
+    }
+    sec.append(head, grid);
+    list.appendChild(sec);
+  }
+}
+
+function _buildHoldingCard(h) {
     const card = document.createElement("article");
     card.className = h.enabled ? "item-card holding-card" : "item-card holding-card disabled";
 
@@ -2484,10 +2670,11 @@ function renderHoldings() {
       head.append(title, link);
       aiBox.appendChild(head);
 
-      if (ai.t_buy_ref || ai.t_sell_ref) {
+      if (ai.t_buy_ref || ai.t_sell_ref || ai.t_buyback_ref) {
         const tline = document.createElement("div");
         tline.className = "ai-holding-tip-body";
-        tline.textContent = `⚡ 做T参考：低吸 ${ai.t_buy_ref || "—"} · 高抛 ${ai.t_sell_ref || "—"}`;
+        const bbPart = ai.t_buyback_ref ? ` · 接回目标价 ${ai.t_buyback_ref}` : "";
+        tline.textContent = `⚡ 做T价格区间：买入 ${ai.t_buy_ref || "—"} · 卖出 ${ai.t_sell_ref || "—"}${bbPart}`;
         aiBox.appendChild(tline);
       }
       if (ai.reason) {
@@ -2557,8 +2744,7 @@ function renderHoldings() {
     foot.appendChild(editBtn);
 
     card.appendChild(foot);
-    list.appendChild(card);
-  }
+    return card;
 }
 
 function syncHoldingFormByMarket() {
@@ -3006,9 +3192,98 @@ function openHoldingCalcModal(h) {
     };
 
     if (ld.best_plan) {
+      const aiWrap = document.createElement("div");
+      aiWrap.className = "ai-holding-tip";
+      aiWrap.style.marginBottom = "10px";
+      const aiHead = document.createElement("div");
+      aiHead.className = "ai-holding-tip-head";
+      const aiTitle = document.createElement("span");
+      aiTitle.className = "ai-holding-tip-title";
+      aiTitle.textContent = "🧠 AI 复核回本策略（按需调用大模型）";
+      const aiBtn = document.createElement("button");
+      aiBtn.type = "button";
+      aiBtn.className = "btn sm primary";
+      aiBtn.textContent = "让 AI 复核并定制方案";
+      aiHead.append(aiTitle, aiBtn);
+      aiWrap.appendChild(aiHead);
+
+      const aiBody = document.createElement("div");
+      aiBody.className = "ai-holding-tip-body";
+      if (h.ai_decision) {
+        const d = h.ai_decision;
+        aiBody.textContent = `最新 AI 投委会参考：${d.action_label || d.action}${d.t_buy_ref || d.t_sell_ref || d.t_buyback_ref ? `（买入区间 ${d.t_buy_ref || "—"} / 卖出区间 ${d.t_sell_ref || "—"}${d.t_buyback_ref ? ` · 接回目标价 ${d.t_buyback_ref}` : ""}）` : ""} · ${d.reason || ""}`;
+      } else {
+        aiBody.textContent = "下方「当前最优回本策略」由确定性规则计算；点击右侧按钮可让大模型结合你的仓位集中度、走势与做T区间进行复核与定制。";
+      }
+      aiWrap.appendChild(aiBody);
+
+      aiBtn.addEventListener("click", async () => {
+        aiBtn.disabled = true;
+        aiBtn.textContent = "AI 分析中…";
+        try {
+          const res = await api(`/api/brain/holdings/${h.id}/review-recovery`, { method: "POST" });
+          aiBody.replaceChildren();
+
+          const topLine = document.createElement("div");
+          topLine.style.display = "flex";
+          topLine.style.justifyContent = "space-between";
+          topLine.style.alignItems = "center";
+          topLine.style.gap = "8px";
+          topLine.style.flexWrap = "wrap";
+          topLine.style.margin = "4px 0";
+
+          const verdictEl = document.createElement("strong");
+          const confTxt = res.confidence != null ? ` · 置信 ${Math.round(res.confidence * 100)}%` : "";
+          verdictEl.textContent = `${res.verdict_label} → 推荐：${res.recommended_plan_title || res.recommended_plan_key}${confTxt}`;
+          topLine.appendChild(verdictEl);
+          if (res.recommended_plan_key) {
+            const adoptAiBtn = _makeAdoptBtn(res.recommended_plan_key);
+            if (!adoptAiBtn.disabled) adoptAiBtn.textContent = "采纳 AI 推荐方案";
+            topLine.appendChild(adoptAiBtn);
+          }
+          aiBody.appendChild(topLine);
+
+          if (res.summary) {
+            const sumEl = document.createElement("div");
+            sumEl.textContent = res.summary;
+            aiBody.appendChild(sumEl);
+          }
+          if (Array.isArray(res.action_steps) && res.action_steps.length) {
+            const ol = document.createElement("ol");
+            ol.style.margin = "6px 0 4px 18px";
+            ol.style.padding = "0";
+            for (const step of res.action_steps) {
+              const li = document.createElement("li");
+              li.textContent = step;
+              ol.appendChild(li);
+            }
+            aiBody.appendChild(ol);
+          }
+          if (res.risk_warning) {
+            const warnEl = document.createElement("div");
+            warnEl.className = "item-err";
+            warnEl.style.marginTop = "4px";
+            warnEl.textContent = `⚠️ 风险底线：${res.risk_warning}`;
+            aiBody.appendChild(warnEl);
+          }
+          const metaEl = document.createElement("div");
+          metaEl.className = "item-sub";
+          metaEl.style.marginTop = "4px";
+          metaEl.textContent = `当前占总持仓 ${res.weight_pct}% · 模型 ${res.model} · ${(res.latency_ms / 1000).toFixed(1)}s · ${res.total_tokens} tokens`;
+          aiBody.appendChild(metaEl);
+          toast("AI 回本策略复核完成");
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          aiBtn.disabled = false;
+          aiBtn.textContent = "重新 AI 复核";
+        }
+      });
+      presetsBox.appendChild(aiWrap);
+
       const bh = document.createElement("div");
       bh.className = "sub-head";
-      bh.textContent = "🏆 当前最优回本策略（首选执行）";
+      bh.textContent = "🏆 当前最优回本策略（规则首选执行）";
       const bBox = document.createElement("div");
       bBox.className = "rec-box good";
       bBox.style.marginBottom = "10px";
@@ -3329,7 +3604,7 @@ function renderLiveBoard() {
     const tTxt = it
       ? (it.signal === "unsuitable"
         ? it.label
-        : `${it.label} (${it.t_buy_price}/${it.t_sell_price})`)
+        : `${it.label} (买 ${it.t_buy_range || it.t_buy_price} / 卖 ${it.t_sell_range || it.t_sell_price}${it.t_buyback_target != null ? ` · 接回 ${it.t_buyback_target}` : ""})`)
       : (r.market === "fund" ? "场外基金" : "—");
     const chartBtn = document.createElement("button");
     chartBtn.type = "button";
@@ -3359,7 +3634,7 @@ function renderLiveBoard() {
   });
   wrap.appendChild(
     makeTable(
-      ["标的", "来源", "最新价", "涨跌%", "今开", "最高 / 最低", "分时均价", "振幅", "做T信号 (低吸/高抛)", "更新时间", "图表"],
+      ["标的", "来源", "最新价", "涨跌%", "今开", "最高 / 最低", "分时均价", "振幅", "做T信号 (买/卖区间 · 接回目标)", "更新时间", "图表"],
       rows,
     ),
   );
@@ -3606,7 +3881,11 @@ async function openLiveChartModal(params) {
     const ch = await api(`/api/intraday-chart?symbol=${encodeURIComponent(params.symbol)}&market=${encodeURIComponent(params.market)}`);
     const last = (ch.points || [])[ch.points.length - 1];
     const modeDesc = ch.mode === "intraday" ? `今日分时 · 共 ${ch.points.length} 分钟点` : `近 ${ch.points.length} 个交易日收盘走势`;
-    $("lc-meta").textContent = `${modeDesc}${last ? ` · 最新 ${last.p} (${last.t})` : ""}${ch.prev_close ? ` · 昨收 ${ch.prev_close}` : ""}`;
+    const tRangeMeta =
+      params.intradayT && params.intradayT.signal !== "unsuitable" && (params.intradayT.t_buy_range || params.intradayT.t_sell_range)
+        ? ` · 买入区间 ${params.intradayT.t_buy_range || "—"} / 卖出区间 ${params.intradayT.t_sell_range || "—"}${params.intradayT.t_buyback_target != null ? ` · 接回目标价 ${params.intradayT.t_buyback_target}` : ""}`
+        : "";
+    $("lc-meta").textContent = `${modeDesc}${last ? ` · 最新 ${last.p} (${last.t})` : ""}${ch.prev_close ? ` · 昨收 ${ch.prev_close}` : ""}${tRangeMeta}`;
     const svgEl = renderFullChartSvg(ch, {
       avgCost: params.avgCost,
       tBuy: params.intradayT?.t_buy_price,
@@ -3735,7 +4014,12 @@ async function openHoldingTModal(h) {
   const refPx = Number(h.last_price ?? h.avg_cost ?? 0);
   const bandPct = Number(h.intraday_t?.band_pct ?? 1.8) / 100;
   $("htr-entry-price").value = refPx || "";
-  $("htr-target-price").value = refPx ? (refPx * (1 - bandPct)).toFixed(3) : "";
+  $("htr-target-price").value =
+    h.intraday_t?.t_buyback_target != null
+      ? h.intraday_t.t_buyback_target
+      : refPx
+      ? (refPx * (1 - bandPct)).toFixed(3)
+      : "";
   $("htr-buy-price").value = h.intraday_t?.t_buy_price ?? (refPx || "");
   $("htr-sell-price").value = h.intraday_t?.t_sell_price ?? (refPx || "");
   $("htr-fee").dataset.manual = "0";
@@ -4149,10 +4433,11 @@ function renderBrainRunDetail(run) {
       reason.textContent = a.reason || "—";
 
       el.append(top, meta, reason);
-      if (a.t_buy_ref || a.t_sell_ref) {
+      if (a.t_buy_ref || a.t_sell_ref || a.t_buyback_ref) {
         const tref = document.createElement("div");
         tref.className = "item-sub";
-        tref.textContent = `⚡ 做T参考：低吸 ${a.t_buy_ref || "—"} · 高抛 ${a.t_sell_ref || "—"}`;
+        const bbPart = a.t_buyback_ref ? ` · 接回目标价 ${a.t_buyback_ref}` : "";
+        tref.textContent = `⚡ 做T价格区间：买入 ${a.t_buy_ref || "—"} · 卖出 ${a.t_sell_ref || "—"}${bbPart}`;
         el.appendChild(tref);
       }
       if (a.stop_loss_ref || a.take_profit_ref) {

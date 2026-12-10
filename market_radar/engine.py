@@ -1211,7 +1211,9 @@ class RadarEngine:
                     f"{it_res['push_rule']}:{t_day}",
                     "日内做T",
                     f"{it_res['label']} · {label}",
-                    f"{it_res['reason']}\n持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
+                    f"{it_res['reason']}\n"
+                    f"买入区间：{it_res['t_buy_range']} · 卖出区间：{it_res['t_sell_range']} · 接回目标价：{it_res['t_buyback_target']}\n"
+                    f"持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
                     max(120, cooldown),
                 ))
 

@@ -1799,6 +1799,32 @@ def evaluate_intraday_t(
 
     t_buy_price = round(anchor * (1.0 - band_pct / 100.0), 3)
     t_sell_price = round(anchor * (1.0 + band_pct / 100.0), 3)
+    outer_band_pct = round(min(5.5, band_pct * 1.5), 2)
+    t_buy_low = round(anchor * (1.0 - outer_band_pct / 100.0), 3)
+    t_buy_high = t_buy_price
+    if pivot_s1 is not None and float(pivot_s1) > 0:
+        s1_f = round(float(pivot_s1), 3)
+        if t_buy_high < s1_f <= round(anchor * 0.99, 3):
+            t_buy_high = s1_f
+        elif round(anchor * 0.945, 3) <= s1_f < t_buy_low:
+            t_buy_low = s1_f
+    if t_buy_low >= t_buy_high:
+        t_buy_low = round(t_buy_high * 0.992, 3)
+
+    t_sell_low = t_sell_price
+    t_sell_high = round(anchor * (1.0 + outer_band_pct / 100.0), 3)
+    if pivot_r1 is not None and float(pivot_r1) > 0:
+        r1_f = round(float(pivot_r1), 3)
+        if round(anchor * 1.01, 3) <= r1_f < t_sell_low:
+            t_sell_low = r1_f
+        elif t_sell_high < r1_f <= round(anchor * 1.055, 3):
+            t_sell_high = r1_f
+    if t_sell_high <= t_sell_low:
+        t_sell_high = round(t_sell_low * 1.008, 3)
+
+    t_buy_range = f"{t_buy_low}~{t_buy_high}"
+    t_sell_range = f"{t_sell_low}~{t_sell_high}"
+    anchor_disp = round(anchor, 3)
     vwap_dev_pct = round((cur_px / anchor - 1.0) * 100.0, 2)
 
     # 1. Suitability gate
@@ -1829,6 +1855,23 @@ def evaluate_intraday_t(
         pivot_r1 is not None and cur_px >= float(pivot_r1) and vwap_dev_pct >= 1.0
     )
 
+    # Paired target prices:
+    # - t_buyback_target: buy-back target after selling high (reverse T)
+    # - t_sell_target: take-profit sell target after buying low (positive T)
+    if hit_sell_zone:
+        t_buyback_target = round(max(anchor_disp, cur_px * (1.0 - band_pct / 100.0)), 3)
+        if t_buyback_target >= cur_px:
+            t_buyback_target = round(cur_px * (1.0 - band_pct / 100.0), 3)
+    else:
+        t_buyback_target = anchor_disp
+
+    if hit_buy_zone:
+        t_sell_target = round(min(anchor_disp, cur_px * (1.0 + band_pct / 100.0)), 3)
+        if t_sell_target <= cur_px:
+            t_sell_target = round(cur_px * (1.0 + band_pct / 100.0), 3)
+    else:
+        t_sell_target = anchor_disp
+
     push_rule: str | None = None
     if suitability in ("low_vol", "small_pos"):
         signal = "unsuitable"
@@ -1844,31 +1887,48 @@ def evaluate_intraday_t(
             signal = "avoid_knife"
             tone = "warn"
             label = "⚠️ 急跌偏离均价但属空头：慎做正T"
-            reason = f"现价 {cur_px} 低于{anchor_source} {anchor}（{vwap_dev_pct:+.2f}%），但趋势偏空，防接飞刀，仅等急拉做反T"
+            reason = (
+                f"现价 {cur_px} 低于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%），"
+                f"但趋势偏空，防接飞刀，仅等急拉至卖出区间 {t_sell_range} 做反T，接回目标价 {t_buyback_target}（买入区间 {t_buy_range}）"
+            )
         elif late_buy_blocked:
             signal = "late_skip"
             tone = "neutral"
             label = "⏰ 尾盘低位：14:30后慎做A股正T"
-            reason = f"现价 {cur_px} 已入低吸区 ≤{t_buy_price}，但临近收盘 T+1 当日无法卖出，避免被动加仓"
+            reason = (
+                f"现价 {cur_px} 已入买入区间 {t_buy_range}（卖出区间 {t_sell_range} · 接回目标价 {t_buyback_target}），"
+                f"但临近收盘 T+1 当日无法卖出，避免被动加仓"
+            )
         else:
             signal = "t_buy"
             tone = "good"
             label = "🟢 正T低吸时机"
             push_rule = "intraday_t_buy"
             s1_txt = f" · 近支撑 S1({pivot_s1})" if pivot_s1 and cur_px <= float(pivot_s1) * 1.005 else ""
-            reason = f"现价 {cur_px} 低于{anchor_source} {anchor}（{vwap_dev_pct:+.2f}%）{s1_txt}，已入低吸区 ≤{t_buy_price}，可轻仓（≤35%）正T低吸，反弹均价附近高抛"
+            reason = (
+                f"现价 {cur_px} 低于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%）{s1_txt}，"
+                f"买入区间 {t_buy_range}（轻仓 ≤35% 正T低吸），"
+                f"高抛目标价 {t_sell_target}（卖出区间 {t_sell_range} · 反T接回目标价 {t_buyback_target}）"
+            )
     elif hit_sell_zone:
         signal = "t_sell"
         tone = "warn"
         label = "🟠 反T高抛时机"
         push_rule = "intraday_t_sell"
         r1_txt = f" · 近压力 R1({pivot_r1})" if pivot_r1 and cur_px >= float(pivot_r1) * 0.995 else ""
-        reason = f"现价 {cur_px} 高于{anchor_source} {anchor}（{vwap_dev_pct:+.2f}%）{r1_txt}，已入高抛区 ≥{t_sell_price}，可先高抛部分底仓，回落均价附近接回"
+        reason = (
+            f"现价 {cur_px} 高于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%）{r1_txt}，"
+            f"卖出区间 {t_sell_range}（先高抛部分底仓），"
+            f"接回目标价 {t_buyback_target}（买入区间 {t_buy_range}）"
+        )
     else:
         signal = "wait"
         tone = "neutral"
         label = f"⚡ {suitability_label}"
-        reason = f"{anchor_source} {anchor}（偏离 {vwap_dev_pct:+.2f}%）· 低吸 ≤{t_buy_price} / 高抛 ≥{t_sell_price}"
+        reason = (
+            f"{anchor_source} {anchor_disp}（偏离 {vwap_dev_pct:+.2f}%）"
+            f"· 买入区间 {t_buy_range} / 卖出区间 {t_sell_range} · 接回目标价 {t_buyback_target}"
+        )
 
     return {
         "market": mkt,
@@ -1880,11 +1940,19 @@ def evaluate_intraday_t(
         "reason": reason,
         "push_rule": push_rule,
         "anchor_source": anchor_source,
-        "anchor_price": round(anchor, 3),
+        "anchor_price": anchor_disp,
         "vwap_dev_pct": vwap_dev_pct,
         "band_pct": band_pct,
         "t_buy_price": t_buy_price,
         "t_sell_price": t_sell_price,
+        "t_buy_low": t_buy_low,
+        "t_buy_high": t_buy_high,
+        "t_sell_low": t_sell_low,
+        "t_sell_high": t_sell_high,
+        "t_buy_range": t_buy_range,
+        "t_sell_range": t_sell_range,
+        "t_buyback_target": t_buyback_target,
+        "t_sell_target": t_sell_target,
         "pivot_s1": pivot_s1,
         "pivot_r1": pivot_r1,
         "atr_pct": atr_f,

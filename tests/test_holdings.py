@@ -779,6 +779,17 @@ def test_intraday_t_radar_rules_and_alerts(tmp_path: Path):
     assert r_buy["push_rule"] == "intraday_t_buy"
     assert r_buy["t_buy_price"] == 9.82
     assert r_buy["t_sell_price"] == 10.18
+    assert r_buy["t_buy_low"] == 9.73
+    assert r_buy["t_buy_high"] == 9.82
+    assert r_buy["t_sell_low"] == 10.18
+    assert r_buy["t_sell_high"] == 10.27
+    assert r_buy["t_buy_range"] == "9.73~9.82"
+    assert r_buy["t_sell_range"] == "10.18~10.27"
+    assert r_buy["t_buyback_target"] == 10.0
+    assert r_buy["t_sell_target"] == 9.956
+    assert "买入区间 9.73~9.82" in r_buy["reason"]
+    assert "卖出区间 10.18~10.27" in r_buy["reason"]
+    assert "接回目标价 10.0" in r_buy["reason"]
 
     # 4. Same dip after 14:30 CST for A-share -> late_skip (no positive-T buy push)
     r_late = evaluate_intraday_t(
@@ -801,6 +812,10 @@ def test_intraday_t_radar_rules_and_alerts(tmp_path: Path):
     )
     assert r_sell["signal"] == "t_sell"
     assert r_sell["push_rule"] == "intraday_t_sell"
+    assert r_sell["t_buyback_target"] == 10.066
+    assert "卖出区间 10.18~10.27" in r_sell["reason"]
+    assert "买入区间 9.73~9.82" in r_sell["reason"]
+    assert "接回目标价 10.066" in r_sell["reason"]
 
     # 6. End-to-end API + holding refresh triggers "日内做T" alert
     async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
@@ -831,7 +846,13 @@ def test_intraday_t_radar_rules_and_alerts(tmp_path: Path):
         assert it is not None
         assert it["signal"] == "t_sell"
         assert it["anchor_source"] == "分时均价"
-        assert any(e["kind"] == "日内做T" for e in st["history"])
+        assert it["t_buy_range"]
+        assert it["t_sell_range"]
+        t_events = [e for e in st["history"] if e["kind"] == "日内做T"]
+        assert t_events
+        assert f"买入区间：{it['t_buy_range']}" in t_events[0]["body"]
+        assert f"卖出区间：{it['t_sell_range']}" in t_events[0]["body"]
+        assert f"接回目标价：{it['t_buyback_target']}" in t_events[0]["body"]
 
 
 def test_live_quote_endpoint_and_t_trade_ledger(tmp_path: Path):

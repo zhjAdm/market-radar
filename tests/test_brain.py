@@ -37,6 +37,17 @@ class FakeLLMClient(LLMClient):
         self.calls.append(system_prompt[:24])
         if "连通性测试" in system_prompt:
             data = {"ok": True, "reply": "connected"}
+        elif "亏损持仓解套顾问" in system_prompt:
+            data = {
+                "verdict": "switch",
+                "verdict_label": "建议切换方案",
+                "recommended_plan_key": "grid_t",
+                "recommended_plan_title": "底仓做T降本",
+                "confidence": 0.81,
+                "summary": "该持仓深套且占总仓位过高，不宜继续大举补仓，建议利用底仓日内做T逐步降本并逢反弹减仓。",
+                "action_steps": ["依托分时均价下方低吸、冲高反T卖出", "单票占比降至30%前暂停新增资金补仓"],
+                "risk_warning": "切忌单边下跌时盲目重仓抄底",
+            }
         elif "【技术面分析师】" in system_prompt:
             data = {
                 "summary": "沪深300ETF超卖企稳，QQQ短线偏强",
@@ -259,6 +270,30 @@ def test_hard_guardrails(tmp_path: Path):
     assert by_sym3["000737"]["t_sell_ref"] == "9.85"
     assert by_sym3["020603"]["guardrail_status"] == "blocked"
     assert "不支持日内做T" in by_sym3["020603"]["guardrail_note"]
+
+    # Backfill t_buy_ref / t_sell_ref / t_buyback_ref from intraday_t when LLM leaves them empty
+    t_context["assets"][0]["intraday_t"] = {
+        "suitable": True,
+        "buy_range": "9.30~9.42",
+        "sell_range": "9.78~9.90",
+        "buyback_target": 9.6,
+    }
+    actions4, _, _ = apply_hard_guardrails(
+        chair_data={
+            "actions": [
+                {"symbol": "000737", "market": "cn", "action": "t_trade", "confidence": 0.80, "suggested_pct": 10, "reason": "日内做T降本"},
+            ]
+        },
+        risk_data={"veto_symbols": []},
+        context=t_context,
+        brain_cfg=cfg,
+        brain_store=bstore,
+        user_id=1,
+    )
+    assert actions4[0]["guardrail_status"] == "approved"
+    assert actions4[0]["t_buy_ref"] == "9.30~9.42"
+    assert actions4[0]["t_sell_ref"] == "9.78~9.90"
+    assert actions4[0]["t_buyback_ref"] == "9.6"
     bstore.close()
 
 
@@ -520,3 +555,116 @@ async def test_scheduler_smart_skips_when_market_is_flat(tmp_path: Path):
         t3 = t2 + 35 * 60
         assert await sched.tick_once(now_ts=t3, now_dt=mon_dt) == [1]
         assert llm_invocations == 2
+
+
+def test_ai_review_holding_recovery_plan_api(tmp_path: Path):
+    async def fake_fetcher(_client, symbol: str, market: str):
+        p = 9.64 if symbol == "000737" else 11.89
+        return Quote(symbol=symbol, market=market, name=symbol, price=p, change_pct=-1.2, date="2026-06-15", vwap=9.59)
+
+    async def fake_bars(_client, symbol: str, market: str, days: int):
+        base = 9.64 if symbol == "000737" else 11.89
+        return [
+            Bar(date=f"2026-04-{(i % 28) + 1:02d}", open=base * 0.98, high=base * 1.03, low=base * 0.96, close=base * (0.97 + i * 0.001), volume=10000)
+            for i in range(45)
+        ]
+
+    app = create_app(
+        Config(data_dir=tmp_path, admin_password=""),
+        fetcher=fake_fetcher,
+        bars_fetcher=fake_bars,
+        llm_client_factory=lambda cfg: FakeLLMClient(cfg),
+        worker=False,
+    )
+    with TestClient(app) as client:
+        r_cfg = client.post("/api/brain/config", json={
+            "llm_base_url": "https://api.deepseek.com/v1",
+            "llm_api_key": "sk-test",
+            "llm_model": "deepseek-chat",
+        })
+        assert r_cfg.status_code == 200
+
+        r_h1 = client.post("/api/holdings", json={
+            "symbol": "000737", "market": "cn", "name": "北方铜业", "shares": 2000, "avg_cost": 16.467,
+        })
+        assert r_h1.status_code == 200
+        hid = r_h1.json()["holding"]["id"]
+
+        r_h2 = client.post("/api/holdings", json={
+            "symbol": "601939", "market": "cn", "name": "建设银行", "shares": 400, "avg_cost": 12.058,
+        })
+        assert r_h2.status_code == 200
+
+        r_rev = client.post(f"/api/brain/holdings/{hid}/review-recovery")
+        assert r_rev.status_code == 200
+        rev = r_rev.json()
+        assert rev["ok"] is True
+        assert rev["verdict"] == "switch"
+        assert rev["recommended_plan_key"]
+        assert rev["weight_pct"] > 60.0
+        assert len(rev["action_steps"]) == 2
+        assert rev["total_tokens"] == 200
+
+
+def test_strategy_templates_and_fund_7day_guardrail(tmp_path: Path):
+    from market_radar.strategies import is_template_applicable, templates_for_market
+
+    fund_keys = {t["key"] for t in templates_for_market("fund")}
+    cn_keys = {t["key"] for t in templates_for_market("cn")}
+
+    # Fund templates exclude intraday/ATR/grid strategies and include smart_dca/fund_trailing
+    assert "smart_dca" in fund_keys and "fund_trailing" in fund_keys
+    assert "volatility_spike" not in fund_keys
+    assert "donchian_breakout" not in fund_keys
+    assert "smart_grid" not in fund_keys
+
+    # Stock/ETF templates include exchange strategies and exclude fund-only strategies
+    assert "volatility_spike" in cn_keys and "smart_grid" in cn_keys and "donchian_breakout" in cn_keys
+    assert "smart_dca" not in cn_keys and "fund_trailing" not in cn_keys
+    assert is_template_applicable("ma_cross", "fund") is True
+    assert is_template_applicable("ma_cross", "cn") is True
+
+    # Guardrail blocks normal sell/reduce on <7-day locked mutual fund, but allows stop_loss with warning
+    bstore = BrainStore(tmp_path / "brain_7d.db")
+    ctx = {
+        "assets": [
+            {
+                "symbol": "020603",
+                "market": "fund",
+                "asset_group": "fund",
+                "name": "易方达红利低波联接",
+                "price": 1.11,
+                "is_holding": True,
+                "holding": {
+                    "weight_pct": 16.0,
+                    "pnl_pct": -1.5,
+                    "fund_lots": {"free_shares": 0, "locked_shares": 4213.17, "any_free": False, "all_locked": True, "days_until_free": 4},
+                },
+                "market_open": True,
+            }
+        ]
+    }
+    cfg = {"min_confidence": 0.65, "max_single_weight_pct": 30.0, "max_single_action_pct": 15.0, "min_cash_pct": 10.0, "cooldown_minutes": 120}
+
+    acts_reduce, _, _ = apply_hard_guardrails(
+        chair_data={"actions": [{"symbol": "020603", "market": "fund", "action": "reduce", "confidence": 0.85, "suggested_pct": 10}]},
+        risk_data={"veto_symbols": []},
+        context=ctx,
+        brain_cfg=cfg,
+        brain_store=bstore,
+        user_id=1,
+    )
+    assert acts_reduce[0]["guardrail_status"] == "blocked"
+    assert "1.5%惩罚费" in acts_reduce[0]["guardrail_note"]
+
+    acts_sl, _, _ = apply_hard_guardrails(
+        chair_data={"actions": [{"symbol": "020603", "market": "fund", "action": "stop_loss", "confidence": 0.85, "suggested_pct": 10}]},
+        risk_data={"veto_symbols": []},
+        context=ctx,
+        brain_cfg=cfg,
+        brain_store=bstore,
+        user_id=1,
+    )
+    assert acts_sl[0]["guardrail_status"] == "adjusted"
+    assert "1.5%惩罚费" in acts_sl[0]["guardrail_note"]
+    bstore.close()

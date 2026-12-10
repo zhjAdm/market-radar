@@ -649,6 +649,7 @@ class BrainStore:
                 "target_weight_pct": a.get("target_weight_pct"),
                 "t_buy_ref": a.get("t_buy_ref") or "",
                 "t_sell_ref": a.get("t_sell_ref") or "",
+                "t_buyback_ref": a.get("t_buyback_ref") or "",
                 "stop_loss_ref": a.get("stop_loss_ref") or "",
                 "take_profit_ref": a.get("take_profit_ref") or "",
                 "reason": a.get("reason") or "",

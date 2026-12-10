@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Request
 
+from .committee import review_holding_recovery_plan
 from .llm import LLM_PRESETS, LLMClient, LLMConfig
 from .scheduler import BrainScheduler
 from .store import BrainStore
@@ -180,5 +181,36 @@ def build_brain_router(require_auth: Callable[[Request], dict]) -> APIRouter:
         if not run:
             raise HTTPException(404, "决策记录不存在")
         return {"run": run}
+
+    @router.post("/holdings/{holding_id}/review-recovery")
+    async def review_recovery_with_ai(request: Request, holding_id: int):
+        user = require_auth(request)
+        uid = int(user["id"])
+        brain_store, scheduler = _deps(request)
+        cfg = request.app.state.config
+        brain_cfg = brain_store.get_config(
+            uid,
+            env_base_url=cfg.llm_base_url,
+            env_api_key=cfg.llm_api_key,
+            env_model=cfg.llm_model,
+        )
+        llm_cfg = brain_store.to_llm_config(brain_cfg)
+        if not llm_cfg.is_configured:
+            raise HTTPException(400, "尚未配置大模型，请先在左侧「AI 决策大脑」中填写 API Key 并保存")
+        client = scheduler.llm_client_factory(llm_cfg)
+        try:
+            return await review_holding_recovery_plan(
+                llm_client=client,
+                radar_store=request.app.state.store,
+                radar_engine=request.app.state.engine,
+                user_id=uid,
+                holding_id=holding_id,
+                brain_cfg=brain_cfg,
+                refresh_quote=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(500, f"AI 复核回本策略失败：{exc}") from None
 
     return router

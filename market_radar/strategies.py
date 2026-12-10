@@ -42,6 +42,7 @@ class Template:
     compute: Callable  # (bars, params, start_index) -> dict[signal_key, list[bool]]
     detail: Callable  # (bars, params, i) -> str
     stateful: bool = False  # depends on start point (e.g. grid), live run starts at rule creation
+    asset_scope: str = "all"  # "all" | "exchange" (stock/ETF/HK/US) | "fund" (off-exchange mutual fund)
     extra: dict = field(default_factory=dict)
 
     def to_public(self) -> dict:
@@ -50,6 +51,7 @@ class Template:
             "name": self.name,
             "category": self.category,
             "description": self.description,
+            "asset_scope": self.asset_scope,
             "params": [
                 {
                     "key": p.key,
@@ -523,7 +525,7 @@ TEMPLATES: dict[str, Template] = {
                 Param("atr_mult", "ATR 止损倍数", 2.0, 0.5, 6),
             ],
             [SignalDef("breakout_up", "向上突破", "buy", "🚀"), SignalDef("breakout_down", "向下跌破", "sell", "🪂")],
-            _donchian, _donchian_detail,
+            _donchian, _donchian_detail, asset_scope="exchange",
         ),
         Template(
             "drawdown_buy", "回撤分档加仓", "定投加仓",
@@ -544,7 +546,7 @@ TEMPLATES: dict[str, Template] = {
                 Param("k", "ATR 倍数", 2.0, 0.5, 10),
             ],
             [SignalDef("spike_up", "异常大涨", "info", "⚡"), SignalDef("spike_down", "异常大跌", "info", "⚠️")],
-            _volspike, _volspike_detail,
+            _volspike, _volspike_detail, asset_scope="exchange",
         ),
         Template(
             "smart_grid", "增强网格", "网格交易",
@@ -556,7 +558,7 @@ TEMPLATES: dict[str, Template] = {
                 Param("confirm_pct", "拐点确认（%，0=到档即提醒）", 1, 0, 20),
             ],
             [SignalDef("grid_buy", "网格买入档", "buy", "🎯"), SignalDef("grid_sell", "网格卖出档", "sell", "💰")],
-            _grid, _grid_detail, stateful=True,
+            _grid, _grid_detail, stateful=True, asset_scope="exchange",
         ),
         Template(
             "percentile_zone", "价格分位区间", "价格温度",
@@ -583,7 +585,7 @@ TEMPLATES: dict[str, Template] = {
                 SignalDef("dca_boost", "加大定投 1.5x", "buy", "🪙"),
                 SignalDef("dca_trim", "高位减投/止盈", "sell", "✂️"),
             ],
-            _smart_dca, _smart_dca_detail,
+            _smart_dca, _smart_dca_detail, asset_scope="fund",
         ),
         Template(
             "fund_trailing", "基金回撤低吸·移动止盈", "基金波段",
@@ -600,10 +602,32 @@ TEMPLATES: dict[str, Template] = {
                 SignalDef("fund_buy", "回撤低吸建仓", "buy", "📥"),
                 SignalDef("fund_sell", "移动止盈离场", "sell", "🏆"),
             ],
-            _fund_trailing, _fund_trailing_detail, stateful=True,
+            _fund_trailing, _fund_trailing_detail, stateful=True, asset_scope="fund",
         ),
     ]
 }
+
+
+def is_template_applicable(template_key: str, market: str) -> bool:
+    tpl = TEMPLATES.get(template_key)
+    if not tpl:
+        return False
+    is_fund = str(market or "").strip().lower() == "fund"
+    if tpl.asset_scope == "fund":
+        return is_fund
+    if tpl.asset_scope == "exchange":
+        return not is_fund
+    return True
+
+
+def templates_for_market(market: str) -> list[dict]:
+    is_fund = str(market or "").strip().lower() == "fund"
+    items = [t for t in TEMPLATES.values() if is_template_applicable(t.key, market)]
+    if is_fund:
+        items.sort(key=lambda t: (0 if t.asset_scope == "fund" else 1))
+    else:
+        items.sort(key=lambda t: (0 if t.asset_scope == "exchange" else 1))
+    return [t.to_public() for t in items]
 
 
 def public_templates() -> list[dict]:
