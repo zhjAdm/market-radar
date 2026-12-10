@@ -95,7 +95,7 @@ CHAIR_SYSTEM_PROMPT = """你是投资决策委员会的【投委会主席】。
   * 场外公募基金 (asset_group="fund")：严禁日内做T与高频短炒！决策以中长期定投加减、回撤分档低吸、满7天移动止盈为主；若 fund_lots.all_locked 为真（持有未满7天），除非极端止损否则一律 hold，避免 1.5% 惩罚性赎回费；
 - 没有高把握机会时，宁可输出 hold（观望），不要为了交易而交易；
 - 【深套持仓解套原则】：当持仓已深亏（如浮亏 >= 20%）时，不要机械按普通止损线喊“一键清仓割肉”；若单票占比已严重超标，绝不盲目加仓，优先评估：
-  1) 对场内股票/ETF 结合 intraday_t 数据输出 action="t_trade"（做T降本，利用底仓在日内高抛低吸逐步摊低成本，并在 t_buy_ref / t_sell_ref / t_buyback_ref 给出明确的买卖价格区间与接回目标价）；
+  1) 对场内股票/ETF 结合 intraday_t、在途做T(open_t_trades)、历史交易(recent_txns/t_summary)与今日剩余可T底仓(t_context)输出 action="t_trade"（若已有在途反T应优先围绕接回目标价闭环，已有在途正T应优先围绕高抛目标价了结，今日T+1可卖额度耗尽则勿盲目建议开新T；并在 t_buy_ref / t_sell_ref / t_buyback_ref 给出明确的买卖价格区间与接回目标价）；
   2) 逢反弹分批 reduce（减仓降低集中度风险）；
   3) 仅在估值极低、仓位未超上限且趋势企稳时才考虑小步 add；
 - 尊重风控官的警告、一票否决清单与仓位上限；
@@ -187,6 +187,39 @@ async def build_decision_context(
                 "stop_loss_pct": h.get("stop_loss_pct"),
                 "trailing_stop_pct": h.get("trailing_stop_pct"),
                 "notes": str(h.get("notes") or "")[:120],
+                "t_summary": h.get("t_summary"),
+                "open_t_trades": [
+                    {
+                        "direction": t.get("direction"),
+                        "shares": t.get("shares"),
+                        "buy_price": t.get("buy_price"),
+                        "sell_price": t.get("sell_price"),
+                        "target_price": t.get("target_price"),
+                        "trade_date": t.get("trade_date"),
+                    }
+                    for t in (h.get("open_t_trades") or [])
+                ],
+                "recent_t_trades": [
+                    {
+                        "direction": t.get("direction"),
+                        "shares": t.get("shares"),
+                        "buy_price": t.get("buy_price"),
+                        "sell_price": t.get("sell_price"),
+                        "net_profit": t.get("net_profit"),
+                        "trade_date": t.get("trade_date"),
+                    }
+                    for t in (h.get("recent_t_trades") or [])[:5]
+                ],
+                "recent_txns": [
+                    {
+                        "side": tx.get("side"),
+                        "shares": tx.get("shares"),
+                        "price": tx.get("price"),
+                        "txn_date": tx.get("txn_date"),
+                        "note": str(tx.get("note") or "")[:40],
+                    }
+                    for tx in (h.get("recent_txns") or [])[:5]
+                ],
             },
             "last_price": h.get("last_price"),
             "last_change_pct": h.get("last_change_pct"),
@@ -343,11 +376,16 @@ async def build_decision_context(
                 has_position=True,
                 shares=shares,
                 now_dt=now_dt,
+                open_t_trades=h.get("open_t_trades"),
+                recent_t_trades=h.get("recent_t_trades"),
+                t_summary=h.get("t_summary"),
+                recent_txns=h.get("recent_txns"),
             )
             if t_info:
                 asset["intraday_t"] = {
                     "suitable": t_info.get("suitability") in ("good", "reverse_only"),
                     "suitability": t_info.get("suitability") or "",
+                    "signal": t_info.get("signal") or "",
                     "label": t_info.get("label") or "",
                     "anchor_price": t_info.get("anchor_price"),
                     "buy_below": t_info.get("t_buy_price"),
@@ -357,6 +395,7 @@ async def build_decision_context(
                     "buyback_target": t_info.get("t_buyback_target"),
                     "sell_target": t_info.get("t_sell_target"),
                     "timing": t_info.get("label") or t_info.get("signal") or "",
+                    "t_context": t_info.get("t_context"),
                 }
 
         # Clean up internal temp fields
@@ -988,6 +1027,10 @@ async def review_holding_recovery_plan(
         has_position=True,
         shares=shares,
         now_dt=now_dt,
+        open_t_trades=holding.get("open_t_trades"),
+        recent_t_trades=holding.get("recent_t_trades"),
+        t_summary=holding.get("t_summary"),
+        recent_txns=holding.get("recent_txns"),
     )
 
     candidate_plans = [
@@ -1022,6 +1065,9 @@ async def review_holding_recovery_plan(
             "max_single_weight_pct": max_single_wt,
             "deep_trapped": pnl_pct <= -20.0,
             "percentile_5y": pct,
+            "t_summary": holding.get("t_summary"),
+            "open_t_trades": holding.get("open_t_trades") or [],
+            "recent_txns": (holding.get("recent_txns") or [])[:5],
         },
         "indicators": {
             k: snap.get(k)

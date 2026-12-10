@@ -1050,3 +1050,123 @@ def test_open_half_t_trade_target_alert_and_close(tmp_path: Path):
         assert r_conv.json()["side"] == "sell"
         assert r_conv.json()["holding"]["shares"] == 700.0
         assert r_conv.json()["holding"]["open_t_status"] == []
+
+
+def test_intraday_t_combines_open_t_and_trade_history(tmp_path: Path):
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+
+    cst = _tz(_td(hours=8))
+    morning_dt = _dt(2026, 12, 10, 10, 30, tzinfo=cst)
+    snap_ok = {"atr_pct": 3.0, "trend": "震荡", "intraday_vwap": 10.00, "pivot_s1": 9.80, "pivot_r1": 10.20}
+
+    # 1. Open reverse T (sold 400 @ 10.20, target <= 9.65): dip to 9.78 should suggest buyback, NOT new positive T
+    open_rev = [{"id": 1, "direction": "reverse", "shares": 400, "sell_price": 10.20, "buy_price": 0.0, "target_price": 9.65, "trade_date": "2026-12-10"}]
+    r_rev_watch = evaluate_intraday_t(
+        market="cn", last_price=9.78, snap=snap_ok, has_position=True, shares=1000, now_dt=morning_dt,
+        open_t_trades=open_rev,
+    )
+    assert r_rev_watch["signal"] == "t_buyback"
+    assert r_rev_watch["push_rule"] == "intraday_t_buyback"
+    assert "在途反T" in r_rev_watch["reason"]
+    assert "勿重复另开正T" in r_rev_watch["reason"]
+    assert r_rev_watch["t_context"]["available_t_shares"] == 600.0
+
+    # 2. Open reverse T already hit (price 9.60 <= target 9.65): suppress duplicate intraday_t push_rule
+    r_rev_hit = evaluate_intraday_t(
+        market="cn", last_price=9.60, snap=snap_ok, has_position=True, shares=1000, now_dt=morning_dt,
+        open_t_trades=open_rev,
+    )
+    assert r_rev_hit["signal"] == "t_buyback"
+    assert r_rev_hit["push_rule"] is None
+
+    # 3. Open positive T (bought 400 @ 9.75, target >= 10.40):
+    #    - rally to 10.25 suggests taking profit on open positive T, NOT opening a reverse T
+    #    - dip to 9.70 blocks duplicate positive T buy
+    open_pos = [{"id": 2, "direction": "positive", "shares": 400, "buy_price": 9.75, "sell_price": 0.0, "target_price": 10.40, "trade_date": "2026-12-10"}]
+    r_pos_tp = evaluate_intraday_t(
+        market="cn", last_price=10.25, snap=snap_ok, has_position=True, shares=1000, now_dt=morning_dt,
+        open_t_trades=open_pos,
+    )
+    assert r_pos_tp["signal"] == "t_take_profit"
+    assert r_pos_tp["push_rule"] == "intraday_t_take_profit"
+    assert "在途正T" in r_pos_tp["reason"]
+    assert "而非另开反T" in r_pos_tp["reason"]
+
+    r_pos_dip = evaluate_intraday_t(
+        market="cn", last_price=9.70, snap=snap_ok, has_position=True, shares=1000, now_dt=morning_dt,
+        open_t_trades=open_pos,
+    )
+    assert r_pos_dip["signal"] == "t_hold_open"
+    assert r_pos_dip["push_rule"] is None
+
+    # 4. A-share T+1 quota exhausted by today's closed T + today's buy-add -> block new T push
+    r_quota = evaluate_intraday_t(
+        market="cn",
+        last_price=10.25,
+        snap=snap_ok,
+        has_position=True,
+        shares=500,
+        now_dt=morning_dt,
+        recent_t_trades=[{"direction": "reverse", "shares": 250, "buy_price": 9.8, "sell_price": 10.1, "net_profit": 70.0, "trade_date": "2026-12-10"}],
+        recent_txns=[
+            {"side": "buy", "shares": 200, "price": 9.9, "txn_date": "2026-12-10", "note": "加仓"},
+            {"side": "buy", "shares": 300, "price": 10.5, "txn_date": "2026-12-01", "note": "首次买入"},
+        ],
+    )
+    assert r_quota["signal"] == "t_quota_used"
+    assert r_quota["push_rule"] is None
+    assert r_quota["t_context"]["available_t_shares"] == 50.0
+    assert r_quota["t_context"]["today_buy_locked_shares"] == 200.0
+    assert r_quota["t_context"]["today_closed_t_shares"] == 250.0
+
+    # 5. Historical T summary & recent txn context included in reason and t_context
+    r_hist = evaluate_intraday_t(
+        market="cn",
+        last_price=10.25,
+        snap=snap_ok,
+        has_position=True,
+        shares=1000,
+        now_dt=morning_dt,
+        t_summary={"count": 4, "win_count": 1, "total_profit": -120.0, "total_cost_drop": -0.12},
+        recent_txns=[{"side": "buy", "shares": 500, "price": 10.80, "txn_date": "2026-12-05", "note": "加仓"}],
+    )
+    assert r_hist["signal"] == "t_sell"
+    assert r_hist["t_context"]["low_win_rate_warn"] is True
+    assert "最近买入 10.8(12-05)" in r_hist["t_context"]["summary_line"]
+    assert "胜率偏低" in r_hist["reason"]
+
+    # 6. End-to-end refresh: when open reverse T hits target, "做T接回" fires with intraday ref and NO duplicate "日内做T"
+    px_box = {"px": 12.25}
+
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(
+            symbol, market, "建设银行",
+            price=px_box["px"], change_pct=-2.5 if px_box["px"] < 12.0 else 0.0,
+            currency="CNY", date="2026-12-10",
+            day_open=12.30, day_high=12.40, day_low=11.85, prev_close=12.30, vwap=12.25,
+        )
+
+    cfg = Config(data_dir=tmp_path / "data_t_ctx_e2e", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    with TestClient(app) as client:
+        h = client.post(
+            "/api/holdings",
+            json={"symbol": "601939", "market": "cn", "name": "建设银行", "shares": 1000, "avg_cost": 12.50, "buy_date": "2026-12-01"},
+        ).json()["holding"]
+        hid = h["id"]
+        client.post(
+            f"/api/holdings/{hid}/t-trade/open",
+            json={"direction": "reverse", "shares": 400, "entry_price": 12.40, "target_price": 12.00},
+        )
+        px_box["px"] = 11.90
+        r_ref = client.post("/api/holdings/refresh")
+        assert r_ref.status_code == 200
+        h_after = r_ref.json()["holdings"][0]
+        assert h_after["intraday_t"]["signal"] == "t_buyback"
+        assert h_after["intraday_t"]["push_rule"] is None
+        hist = client.get("/api/state").json()["history"]
+        buyback_alerts = [e for e in hist if e["kind"] == "做T接回"]
+        dup_intraday_alerts = [e for e in hist if e["kind"] == "日内做T"]
+        assert buyback_alerts
+        assert "日内参考：" in buyback_alerts[0]["body"]
+        assert dup_intraday_alerts == []

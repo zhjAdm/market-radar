@@ -1204,27 +1204,44 @@ class RadarEngine:
                 has_position=True,
                 shares=float(updated.get("shares") or 0),
                 now_dt=now_dt,
+                open_t_trades=updated.get("open_t_trades"),
+                recent_t_trades=updated.get("recent_t_trades"),
+                t_summary=updated.get("t_summary"),
+                recent_txns=updated.get("recent_txns"),
             )
+            t_ctx_line = ((it_res or {}).get("t_context") or {}).get("summary_line") or ""
             if it_res and it_res.get("push_rule"):
                 t_day = quote.date or now_dt.date().isoformat()
+                ctx_block = f"\n交易上下文：{t_ctx_line}" if t_ctx_line else ""
                 h_alerts.append((
                     f"{it_res['push_rule']}:{t_day}",
                     "日内做T",
                     f"{it_res['label']} · {label}",
                     f"{it_res['reason']}\n"
                     f"买入区间：{it_res['t_buy_range']} · 卖出区间：{it_res['t_sell_range']} · 接回目标价：{it_res['t_buyback_target']}\n"
-                    f"持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
+                    f"持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%{ctx_block}",
                     max(120, cooldown),
                 ))
 
             # Open half-leg T-trade target buy-back / sell-high alerts + 14:45 EOD reminder
+            it_ref_line = (
+                f"\n日内参考：{it_res['anchor_source']} {it_res['anchor_price']} · 买入区间 {it_res['t_buy_range']} · 卖出区间 {it_res['t_sell_range']}"
+                if it_res
+                else ""
+            )
+            t_sum = updated.get("t_summary") or {}
+            hist_t_line = (
+                f"\n历史做T：{t_sum['count']}次（胜 {t_sum['win_count']} 次，累计降本 {t_sum['total_profit']:+.2f}元）"
+                if t_sum.get("count")
+                else ""
+            )
             for ot in evaluate_open_t_trades(updated, now_dt=now_dt):
                 if ot.get("hit"):
                     h_alerts.append((
                         f"t_open_hit:{ot['id']}",
                         "做T接回" if ot["direction"] == "reverse" else "做T高抛",
                         f"{ot['label']} · {label}",
-                        f"{ot['summary']}\n持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%",
+                        f"{ot['summary']}\n持仓均价 {updated['avg_cost']} · 浮盈亏 {pnl_pct:+.2f}%{it_ref_line}{hist_t_line}",
                         max(60, cooldown // 2),
                     ))
                 elif ot.get("eod_warn"):
@@ -1232,7 +1249,7 @@ class RadarEngine:
                         f"t_open_eod:{ot['id']}:{now_dt.date().isoformat()}",
                         "做T尾盘提醒",
                         f"⏰ 尾盘做T未闭环 · {label}",
-                        f"{ot['summary']}\n临近 15:00 收盘，请确认是否接回/高抛或留作减仓/加仓。",
+                        f"{ot['summary']}\n临近 15:00 收盘，请确认是否接回/高抛或留作减仓/加仓。{it_ref_line}{hist_t_line}",
                         24 * 60,
                     ))
 

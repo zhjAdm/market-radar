@@ -1090,9 +1090,12 @@ class Store:
         out = []
         for r in rows:
             d = dict(r)
-            txns = self._holding_txns_asc(int(d["id"])) if d.get("market") == "fund" else []
-            d["t_summary"] = self._holding_t_summary(int(d["id"]))
-            d["open_t_trades"] = self._holding_open_t_trades(int(d["id"]))
+            hid = int(d["id"])
+            txns = self._holding_txns_asc(hid) if d.get("market") == "fund" else []
+            d["t_summary"] = self._holding_t_summary(hid)
+            d["open_t_trades"] = self._holding_open_t_trades(hid)
+            d["recent_t_trades"] = self._holding_recent_closed_t_trades(hid)
+            d["recent_txns"] = self._holding_recent_txns(hid)
             out.append(_enrich_holding(d, txns=txns))
         return out
 
@@ -1110,15 +1113,44 @@ class Store:
         if not row:
             return None
         d = dict(row)
-        txns = self._holding_txns_asc(int(d["id"])) if d.get("market") == "fund" else []
-        d["t_summary"] = self._holding_t_summary(int(d["id"]))
-        d["open_t_trades"] = self._holding_open_t_trades(int(d["id"]))
+        hid = int(d["id"])
+        txns = self._holding_txns_asc(hid) if d.get("market") == "fund" else []
+        d["t_summary"] = self._holding_t_summary(hid)
+        d["open_t_trades"] = self._holding_open_t_trades(hid)
+        d["recent_t_trades"] = self._holding_recent_closed_t_trades(hid)
+        d["recent_txns"] = self._holding_recent_txns(hid)
         return _enrich_holding(d, txns=txns)
 
     def _holding_open_t_trades(self, holding_id: int) -> list[dict]:
         rows = self.db.execute(
             "SELECT * FROM holding_t_trades WHERE holding_id=? AND status='open' ORDER BY id DESC",
             (int(holding_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _holding_recent_closed_t_trades(self, holding_id: int, limit: int = 10) -> list[dict]:
+        rows = self.db.execute(
+            """
+            SELECT id, direction, shares, buy_price, sell_price, fee, net_profit, cost_drop, trade_date, note
+            FROM holding_t_trades
+            WHERE holding_id=? AND status='closed'
+            ORDER BY trade_date DESC, id DESC
+            LIMIT ?
+            """,
+            (int(holding_id), int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _holding_recent_txns(self, holding_id: int, limit: int = 10) -> list[dict]:
+        rows = self.db.execute(
+            """
+            SELECT id, side, shares, price, txn_date, note
+            FROM holding_txns
+            WHERE holding_id=?
+            ORDER BY txn_date DESC, id DESC
+            LIMIT ?
+            """,
+            (int(holding_id), int(limit)),
         ).fetchall()
         return [dict(r) for r in rows]
 

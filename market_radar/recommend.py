@@ -1752,16 +1752,24 @@ def evaluate_intraday_t(
     has_position: bool = False,
     shares: float = 0.0,
     now_dt=None,
+    open_t_trades: list[dict] | None = None,
+    recent_t_trades: list[dict] | None = None,
+    t_summary: dict | None = None,
+    recent_txns: list[dict] | None = None,
 ) -> dict | None:
     """Evaluate intraday T+0 trading suitability, dynamic VWAP/Pivot levels, and live buy/sell timing.
 
     Applies only to exchange-traded stocks/ETFs (``cn``, ``hk``, ``us``); returns ``None`` for funds/fx/commodities.
+    When ``open_t_trades``, ``recent_t_trades``, ``t_summary``, or ``recent_txns`` are provided, the signal,
+    push rule, and reason incorporate in-progress T operations, T+1 remaining sellable quota, and trade history.
     """
     mkt = str(market or "").lower()
     if mkt not in ("cn", "hk", "us"):
         return None
     if last_price is None or float(last_price) <= 0:
         return None
+
+    from datetime import date as _date
 
     cur_px = float(last_price)
     snap = snap or {}
@@ -1773,6 +1781,7 @@ def evaluate_intraday_t(
     pivot_p = snap.get("pivot_p")
     pivot_s1 = snap.get("pivot_s1")
     pivot_r1 = snap.get("pivot_r1")
+    today_str = now_dt.date().isoformat() if now_dt is not None else _date.today().isoformat()
 
     if vwap and float(vwap) > 0:
         anchor = float(vwap)
@@ -1872,6 +1881,128 @@ def evaluate_intraday_t(
     else:
         t_sell_target = anchor_disp
 
+    # --- In-progress T trades & historical trade context ---
+    open_list = list(open_t_trades or [])
+    closed_t_list = list(recent_t_trades or [])
+    txn_list = list(recent_txns or [])
+
+    open_reverse = [t for t in open_list if str(t.get("direction") or "reverse") == "reverse"]
+    open_positive = [t for t in open_list if str(t.get("direction") or "reverse") != "reverse"]
+    open_reverse_shares = round(sum(float(t.get("shares") or 0) for t in open_reverse), 4)
+    open_positive_shares = round(sum(float(t.get("shares") or 0) for t in open_positive), 4)
+    open_reverse_hit = any(
+        float(t.get("target_price") or 0) > 0 and cur_px <= float(t["target_price"])
+        for t in open_reverse
+    )
+    open_positive_hit = any(
+        float(t.get("target_price") or 0) > 0 and cur_px >= float(t["target_price"])
+        for t in open_positive
+    )
+    rev_primary = (
+        max(open_reverse, key=lambda t: float(t.get("target_price") or 0))
+        if open_reverse
+        else None
+    )
+    pos_primary = (
+        min(
+            open_positive,
+            key=lambda t: float(t.get("target_price") or 1e12),
+        )
+        if open_positive
+        else None
+    )
+
+    today_closed_t = [t for t in closed_t_list if str(t.get("trade_date") or "")[:10] == today_str]
+    today_closed_t_count = len(today_closed_t)
+    today_closed_t_shares = round(sum(float(t.get("shares") or 0) for t in today_closed_t), 4)
+    today_closed_t_profit = round(sum(float(t.get("net_profit") or 0) for t in today_closed_t), 2)
+
+    # Identify today's T+1 locked buys (excluding a single default "首次买入" import row)
+    is_single_initial_import = (
+        len(txn_list) == 1
+        and str(txn_list[0].get("side") or "") == "buy"
+        and str(txn_list[0].get("txn_date") or "")[:10] == today_str
+        and str(txn_list[0].get("note") or "").strip() in ("", "首次买入")
+    )
+    today_buy_locked_shares = 0.0
+    today_sell_shares = 0.0
+    if not is_single_initial_import:
+        for tx in txn_list:
+            if str(tx.get("txn_date") or "")[:10] != today_str:
+                continue
+            if str(tx.get("side") or "") == "buy":
+                today_buy_locked_shares += float(tx.get("shares") or 0)
+            elif str(tx.get("side") or "") == "sell":
+                today_sell_shares += float(tx.get("shares") or 0)
+    today_buy_locked_shares = round(today_buy_locked_shares, 4)
+    today_sell_shares = round(today_sell_shares, 4)
+
+    last_txn_brief: dict | None = None
+    if txn_list and not is_single_initial_import:
+        lt = txn_list[0]
+        last_txn_brief = {
+            "side": str(lt.get("side") or ""),
+            "shares": round(float(lt.get("shares") or 0), 4),
+            "price": round(float(lt.get("price") or 0), 4),
+            "txn_date": str(lt.get("txn_date") or "")[:10],
+            "note": str(lt.get("note") or ""),
+        }
+
+    base_shares = float(shares or 0)
+    if has_position:
+        if mkt == "cn":
+            available_t_shares = round(
+                max(0.0, base_shares - today_buy_locked_shares - open_reverse_shares - today_closed_t_shares),
+                4,
+            )
+            quota_exhausted = available_t_shares < 100
+        else:
+            available_t_shares = round(max(0.0, base_shares - open_reverse_shares), 4)
+            quota_exhausted = available_t_shares <= 0
+    else:
+        available_t_shares = 0.0
+        quota_exhausted = False
+
+    hist_t_count = int((t_summary or {}).get("count") or 0)
+    hist_t_win_count = int((t_summary or {}).get("win_count") or 0)
+    hist_t_total_profit = round(float((t_summary or {}).get("total_profit") or 0), 2)
+    hist_t_win_rate_pct = (
+        round(hist_t_win_count / hist_t_count * 100.0, 1) if hist_t_count > 0 else None
+    )
+    low_win_rate_warn = bool(
+        hist_t_count >= 3 and ((hist_t_win_rate_pct or 0.0) < 40.0 or hist_t_total_profit < 0)
+    )
+
+    context_parts: list[str] = []
+    if open_reverse and rev_primary is not None:
+        r_px = float(rev_primary.get("sell_price") or 0)
+        r_tgt = float(rev_primary.get("target_price") or 0)
+        context_parts.append(f"在途反T {open_reverse_shares:g}股（卖@{r_px}→接回≤{r_tgt}）")
+    if open_positive and pos_primary is not None:
+        p_px = float(pos_primary.get("buy_price") or 0)
+        p_tgt = float(pos_primary.get("target_price") or 0)
+        context_parts.append(f"在途正T {open_positive_shares:g}股（买@{p_px}→高抛≥{p_tgt}）")
+    if has_position and (today_buy_locked_shares > 0 or open_reverse_shares > 0 or today_closed_t_shares > 0):
+        context_parts.append(f"今日剩余可T底仓 {available_t_shares:g}股")
+    if today_closed_t_count > 0:
+        context_parts.append(f"今日已闭环做T {today_closed_t_count}次（{today_closed_t_profit:+.2f}元）")
+    if today_buy_locked_shares > 0 and mkt == "cn":
+        context_parts.append(f"今日新买 {today_buy_locked_shares:g}股（T+1锁定）")
+    if today_sell_shares > 0:
+        context_parts.append(f"今日已减仓 {today_sell_shares:g}股")
+    if last_txn_brief:
+        side_cn = "买入" if last_txn_brief["side"] == "buy" else "卖出"
+        dt_short = last_txn_brief["txn_date"][5:] if len(last_txn_brief["txn_date"]) >= 10 else last_txn_brief["txn_date"]
+        context_parts.append(f"最近{side_cn} {last_txn_brief['price']}({dt_short})")
+    if hist_t_count > 0:
+        wr_txt = f"胜率{hist_t_win_rate_pct:.0f}%" if hist_t_win_rate_pct is not None else ""
+        hist_str = f"历史做T {hist_t_count}次（{wr_txt}，累计{hist_t_total_profit:+.2f}元）"
+        if low_win_rate_warn:
+            hist_str += "，近期胜率偏低宜控仓"
+        context_parts.append(hist_str)
+    context_summary_line = " · ".join(context_parts)
+    history_suffix = f"；{context_summary_line}" if context_summary_line else ""
+
     push_rule: str | None = None
     if suitability in ("low_vol", "small_pos"):
         signal = "unsuitable"
@@ -1883,13 +2014,67 @@ def evaluate_intraday_t(
             else "A 股 T+1 做 T 至少需要 200 股底仓，当前份数不足"
         )
     elif hit_buy_zone:
-        if trend == "空头":
+        if open_reverse and rev_primary is not None:
+            r_entry = float(rev_primary.get("sell_price") or 0)
+            r_tgt = float(rev_primary.get("target_price") or 0)
+            r_qty = float(rev_primary.get("shares") or 0)
+            r_est = round((r_entry - cur_px) * r_qty, 2)
+            if open_reverse_hit:
+                signal = "t_buyback"
+                tone = "good"
+                label = "🟢 反T接回区间（在途单已到目标）"
+                push_rule = None  # already pushed by evaluate_open_t_trades ("做T接回")
+                reason = (
+                    f"现价 {cur_px} 已达在途反T接回目标 ≤{r_tgt}（已卖 {r_qty:g}股 @{r_entry}，预计赚 {r_est:+.2f}元），"
+                    f"请优先接回闭环该笔反T，勿重复另开正T"
+                )
+            elif cur_px < r_entry:
+                signal = "t_buyback"
+                tone = "good"
+                label = "🟢 反T分批接回观察"
+                push_rule = "intraday_t_buyback"
+                reason = (
+                    f"当前有在途反T（已卖 {r_qty:g}股 @{r_entry}，目标接回 ≤{r_tgt}），"
+                    f"现价 {cur_px} 已入日内买入区间 {t_buy_range}（预计可赚 {r_est:+.2f}元），"
+                    f"可优先分批接回该笔反T，勿重复另开正T"
+                )
+            else:
+                signal = "t_buyback"
+                tone = "neutral"
+                label = "⏳ 反T待接回（现价高于卖价）"
+                push_rule = None
+                reason = (
+                    f"当前有在途反T（已卖 {r_qty:g}股 @{r_entry}，目标接回 ≤{r_tgt}），"
+                    f"现价 {cur_px} 虽入日内买入区间 {t_buy_range}，但仍高于反T卖价，暂不建议亏价接回或另开正T"
+                )
+        elif open_positive and pos_primary is not None:
+            p_entry = float(pos_primary.get("buy_price") or 0)
+            p_tgt = float(pos_primary.get("target_price") or 0)
+            p_qty = float(pos_primary.get("shares") or 0)
+            signal = "t_hold_open"
+            tone = "warn"
+            label = "⚠️ 已有在途正T：暂停重复低吸"
+            push_rule = None
+            reason = (
+                f"当前已有在途正T（已买 {p_qty:g}股 @{p_entry}，目标高抛 ≥{p_tgt}），"
+                f"现价 {cur_px} 虽入买入区间 {t_buy_range}，建议先观察或处理已有在途正T，避免连续低吸变成被动重仓"
+            )
+        elif quota_exhausted:
+            signal = "t_quota_used"
+            tone = "neutral"
+            label = "⏸️ 今日可T底仓已用完"
+            push_rule = None
+            reason = (
+                f"现价 {cur_px} 已入买入区间 {t_buy_range}，但今日可卖T+1底仓仅剩 {available_t_shares:g}股，"
+                f"今日无法完成正T闭环，暂停低吸提醒{history_suffix}"
+            )
+        elif trend == "空头":
             signal = "avoid_knife"
             tone = "warn"
             label = "⚠️ 急跌偏离均价但属空头：慎做正T"
             reason = (
                 f"现价 {cur_px} 低于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%），"
-                f"但趋势偏空，防接飞刀，仅等急拉至卖出区间 {t_sell_range} 做反T，接回目标价 {t_buyback_target}（买入区间 {t_buy_range}）"
+                f"但趋势偏空，防接飞刀，仅等急拉至卖出区间 {t_sell_range} 做反T，接回目标价 {t_buyback_target}（买入区间 {t_buy_range}）{history_suffix}"
             )
         elif late_buy_blocked:
             signal = "late_skip"
@@ -1897,7 +2082,7 @@ def evaluate_intraday_t(
             label = "⏰ 尾盘低位：14:30后慎做A股正T"
             reason = (
                 f"现价 {cur_px} 已入买入区间 {t_buy_range}（卖出区间 {t_sell_range} · 接回目标价 {t_buyback_target}），"
-                f"但临近收盘 T+1 当日无法卖出，避免被动加仓"
+                f"但临近收盘 T+1 当日无法卖出，避免被动加仓{history_suffix}"
             )
         else:
             signal = "t_buy"
@@ -1908,26 +2093,75 @@ def evaluate_intraday_t(
             reason = (
                 f"现价 {cur_px} 低于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%）{s1_txt}，"
                 f"买入区间 {t_buy_range}（轻仓 ≤35% 正T低吸），"
-                f"高抛目标价 {t_sell_target}（卖出区间 {t_sell_range} · 反T接回目标价 {t_buyback_target}）"
+                f"高抛目标价 {t_sell_target}（卖出区间 {t_sell_range} · 反T接回目标价 {t_buyback_target}）{history_suffix}"
             )
     elif hit_sell_zone:
-        signal = "t_sell"
-        tone = "warn"
-        label = "🟠 反T高抛时机"
-        push_rule = "intraday_t_sell"
-        r1_txt = f" · 近压力 R1({pivot_r1})" if pivot_r1 and cur_px >= float(pivot_r1) * 0.995 else ""
-        reason = (
-            f"现价 {cur_px} 高于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%）{r1_txt}，"
-            f"卖出区间 {t_sell_range}（先高抛部分底仓），"
-            f"接回目标价 {t_buyback_target}（买入区间 {t_buy_range}）"
-        )
+        if open_positive and pos_primary is not None:
+            p_entry = float(pos_primary.get("buy_price") or 0)
+            p_tgt = float(pos_primary.get("target_price") or 0)
+            p_qty = float(pos_primary.get("shares") or 0)
+            p_est = round((cur_px - p_entry) * p_qty, 2)
+            if open_positive_hit:
+                signal = "t_take_profit"
+                tone = "warn"
+                label = "🟠 正T高抛区间（在途单已到目标）"
+                push_rule = None  # already pushed by evaluate_open_t_trades ("做T高抛")
+                reason = (
+                    f"现价 {cur_px} 已达在途正T高抛目标 ≥{p_tgt}（已买 {p_qty:g}股 @{p_entry}，预计赚 {p_est:+.2f}元），"
+                    f"请优先高抛了结该笔正T，而非另开反T"
+                )
+            elif cur_px > p_entry:
+                signal = "t_take_profit"
+                tone = "warn"
+                label = "🟠 正T分批高抛观察"
+                push_rule = "intraday_t_take_profit"
+                reason = (
+                    f"当前有在途正T（已买 {p_qty:g}股 @{p_entry}，目标高抛 ≥{p_tgt}），"
+                    f"现价 {cur_px} 已入日内卖出区间 {t_sell_range}（预计可赚 {p_est:+.2f}元），"
+                    f"可优先分批高抛了结该笔正T，而非另开反T"
+                )
+            else:
+                signal = "t_take_profit"
+                tone = "neutral"
+                label = "⏳ 正T待高抛（现价低于买价）"
+                push_rule = None
+                reason = (
+                    f"当前有在途正T（已买 {p_qty:g}股 @{p_entry}，目标高抛 ≥{p_tgt}），"
+                    f"现价 {cur_px} 虽入日内卖出区间 {t_sell_range}，但仍低于正T买价，暂不建议亏价了结或另开反T"
+                )
+        elif quota_exhausted:
+            signal = "t_quota_used"
+            tone = "neutral"
+            label = "⏸️ 底仓已在途反T中" if open_reverse else "⏸️ 今日可T底仓已用完"
+            push_rule = None
+            reason = (
+                f"现价 {cur_px} 虽入卖出区间 {t_sell_range}，但今日剩余可卖底仓仅 {available_t_shares:g}股，"
+                f"暂停追加反T高抛{history_suffix}"
+            )
+        else:
+            signal = "t_sell"
+            tone = "warn"
+            label = "🟠 反T高抛时机（已有在途反T）" if open_reverse else "🟠 反T高抛时机"
+            push_rule = "intraday_t_sell"
+            r1_txt = f" · 近压力 R1({pivot_r1})" if pivot_r1 and cur_px >= float(pivot_r1) * 0.995 else ""
+            open_rev_prefix = ""
+            if open_reverse and rev_primary is not None:
+                open_rev_prefix = (
+                    f"已有在途反T {open_reverse_shares:g}股（卖@{float(rev_primary.get('sell_price') or 0)}待接回），"
+                    f"剩余可卖 {available_t_shares:g}股，若继续高抛请控仓；"
+                )
+            reason = (
+                f"{open_rev_prefix}现价 {cur_px} 高于{anchor_source} {anchor_disp}（{vwap_dev_pct:+.2f}%）{r1_txt}，"
+                f"卖出区间 {t_sell_range}（先高抛部分底仓），"
+                f"接回目标价 {t_buyback_target}（买入区间 {t_buy_range}）{history_suffix}"
+            )
     else:
         signal = "wait"
         tone = "neutral"
         label = f"⚡ {suitability_label}"
         reason = (
             f"{anchor_source} {anchor_disp}（偏离 {vwap_dev_pct:+.2f}%）"
-            f"· 买入区间 {t_buy_range} / 卖出区间 {t_sell_range} · 接回目标价 {t_buyback_target}"
+            f"· 买入区间 {t_buy_range} / 卖出区间 {t_sell_range} · 接回目标价 {t_buyback_target}{history_suffix}"
         )
 
     return {
@@ -1956,6 +2190,24 @@ def evaluate_intraday_t(
         "pivot_s1": pivot_s1,
         "pivot_r1": pivot_r1,
         "atr_pct": atr_f,
+        "t_context": {
+            "available_t_shares": available_t_shares,
+            "today_buy_locked_shares": today_buy_locked_shares,
+            "today_sell_shares": today_sell_shares,
+            "today_closed_t_count": today_closed_t_count,
+            "today_closed_t_shares": today_closed_t_shares,
+            "today_closed_t_profit": today_closed_t_profit,
+            "open_reverse_count": len(open_reverse),
+            "open_reverse_shares": open_reverse_shares,
+            "open_positive_count": len(open_positive),
+            "open_positive_shares": open_positive_shares,
+            "hist_t_count": hist_t_count,
+            "hist_t_win_rate_pct": hist_t_win_rate_pct,
+            "hist_t_total_profit": hist_t_total_profit,
+            "low_win_rate_warn": low_win_rate_warn,
+            "last_txn": last_txn_brief,
+            "summary_line": context_summary_line,
+        },
     }
 
 

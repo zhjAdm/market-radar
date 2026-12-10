@@ -343,6 +343,10 @@ def create_app(
                 has_position=True,
                 shares=float(h.get("shares") or 0),
                 now_dt=now_dt,
+                open_t_trades=h.get("open_t_trades"),
+                recent_t_trades=h.get("recent_t_trades"),
+                t_summary=h.get("t_summary"),
+                recent_txns=h.get("recent_txns"),
             )
             h["open_t_status"] = evaluate_open_t_trades(h, now_dt=now_dt)
             if brain_store is not None:

@@ -1267,7 +1267,14 @@ function renderIntradayTStrip(it) {
     it.pivot_s1 && it.pivot_r1
       ? `（Pivot 支撑 S1: ${it.pivot_s1} / 压力 R1: ${it.pivot_r1}）`
       : "";
-  if (it.signal === "t_buy" || it.signal === "t_sell" || it.signal === "avoid_knife") {
+  if (
+    it.signal === "t_buy" ||
+    it.signal === "t_sell" ||
+    it.signal === "avoid_knife" ||
+    it.signal === "t_buyback" ||
+    it.signal === "t_take_profit" ||
+    it.signal === "t_hold_open"
+  ) {
     const box = document.createElement("div");
     box.className = `rec-box ${it.tone || "neutral"}`;
     box.title = `${it.reason}${pivotTip}`;
@@ -1283,10 +1290,11 @@ function renderIntradayTStrip(it) {
   const line = document.createElement("div");
   line.className = "holding-rules-line";
   line.title = `${it.reason}${pivotTip}`;
-  if (it.signal === "unsuitable") {
-    line.textContent = it.label;
+  if (it.signal === "unsuitable" || it.signal === "t_quota_used") {
+    line.textContent = it.signal === "t_quota_used" ? `${it.label} · ${it.reason}` : it.label;
   } else {
-    line.textContent = `${it.label} · ${it.anchor_source} ${it.anchor_price} · 买入区间 ${buyRange} · 卖出区间 ${sellRange}${buybackTxt}`;
+    const ctxTxt = it.t_context && it.t_context.summary_line ? ` · ${it.t_context.summary_line}` : "";
+    line.textContent = `${it.label} · ${it.anchor_source} ${it.anchor_price} · 买入区间 ${buyRange} · 卖出区间 ${sellRange}${buybackTxt}${ctxTxt}`;
   }
   return line;
 }
