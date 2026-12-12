@@ -9,7 +9,7 @@ import time
 
 import httpx
 
-from . import indicators
+from . import indicators, tracking
 from .history import HistoryService, merge_live_bar
 from .holidays import (
     fetch_online_holidays,
@@ -587,6 +587,7 @@ class RadarEngine:
         self.tz = timezone(timedelta(hours=config.timezone_offset_hours))
         self.task: asyncio.Task | None = None
         self.last_run_at: float = 0.0
+        self.poll_status: dict = {}
         self._lock = asyncio.Lock()
         self.last_recommendations: list[dict] = []
         self.last_rec_at: float = 0.0
@@ -614,12 +615,13 @@ class RadarEngine:
         while True:
             try:
                 await self.maybe_sync_holidays()
-                await self.run_cycle(force=False)
+                result = await self.run_cycle(force=False)
+                self.poll_status = dict(result, completed=time.time())
                 await self.check_scheduled_digest()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                self.poll_status.update(error=type(exc).__name__, failed_at=time.time())
             settings = self.store.get_settings(self.config.default_bark_url)
             interval = max(15, int(settings.get("poll_interval_seconds") or self.config.poll_interval_seconds))
             await asyncio.sleep(interval)
@@ -760,9 +762,10 @@ class RadarEngine:
                     quote_cache[key] = (None, f"{type(exc).__name__}: {exc}")
 
             quote, err_msg = quote_cache[key]
-            if quote is None:
+            status = tracking.observe(self.store.db, item, quote, now_dt, custom_holidays, synced_holidays)
+            if status == "error" or (quote.source and status != "ok"):
                 errors += 1
-                self.store.update_quote(item["id"], error=err_msg)
+                self.store.update_quote(item["id"], error=err_msg or f"行情时效异常 {status} · {quote.date if quote else '-'}")
                 continue
 
             if key not in bars_cache:
@@ -868,6 +871,8 @@ class RadarEngine:
         errors += h_errors
 
         triggered += await self._flush_pending_alerts(pending_by_user, _get_user_settings)
+        for uid in {int(h["user_id"]) for h in holdings}:
+            tracking.capture(self.store, uid, now_dt.date().isoformat())
         self.last_run_at = time.time()
         return {"checked": checked, "triggered": triggered, "errors": errors}
 
@@ -910,6 +915,8 @@ class RadarEngine:
                 pending_by_user=pending_by_user,
             )
             triggered = await self._flush_pending_alerts(pending_by_user, _get_u)
+            for uid in {int(h["user_id"]) for h in holdings}:
+                tracking.capture(self.store, uid, now_dt.date().isoformat())
             return {"checked": checked, "triggered": triggered, "errors": errors}
 
     async def _flush_pending_alerts(
@@ -1035,9 +1042,10 @@ class RadarEngine:
                     quote_cache[key] = (None, f"{type(exc).__name__}: {exc}")
 
             quote, err_msg = quote_cache[key]
-            if quote is None:
+            status = tracking.observe(self.store.db, h, quote, now_dt, custom_holidays, synced_holidays)
+            if status == "error" or (quote.source and status != "ok"):
                 errors += 1
-                self.store.update_holding_quote(h["id"], error=err_msg)
+                self.store.update_holding_quote(h["id"], error=err_msg or f"行情时效异常 {status} · {quote.date if quote else '-'}")
                 continue
 
             if key not in bars_cache:

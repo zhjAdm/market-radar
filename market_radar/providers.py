@@ -63,6 +63,9 @@ class Quote:
     day_low: float | None = None
     prev_close: float | None = None
     vwap: float | None = None  # intraday volume-weighted average price (分时均价)
+    source: str = ""
+    estimated: bool = False
+    quote_time: str = ""
 
 
 @dataclass
@@ -184,6 +187,7 @@ async def fetch_cn_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
         trade_date = datetime.fromtimestamp(ts, CN_TZ).date().isoformat()
 
     return Quote(
+        source="东方财富", quote_time=datetime.fromtimestamp(ts, CN_TZ).isoformat() if trade_date else "",
         symbol=symbol,
         market="cn",
         name=str(data.get("f58") or symbol),
@@ -308,6 +312,7 @@ async def fetch_yahoo_quote(client: httpx.AsyncClient, symbol: str, market: str)
     y_vwap = round((y_high + y_low + price) / 3.0, 3) if (y_high and y_low) else None
 
     return Quote(
+        source="Yahoo", quote_time=datetime.fromtimestamp(int(meta["regularMarketTime"]), timezone.utc).isoformat() if trade_date else "",
         symbol=symbol,
         market=market,
         name=str(meta.get("shortName") or meta.get("longName") or symbol),
@@ -418,6 +423,7 @@ async def fetch_tencent_quote(client: httpx.AsyncClient, symbol: str, market: st
 
     currency = {"cn": "CNY", "hk": "HKD", "us": "USD"}.get(market, "")
     return Quote(
+        source="腾讯", quote_time=parts[30] if len(parts) > 30 else "",
         symbol=symbol,
         market=market,
         name=parts[1] or symbol,
@@ -664,6 +670,7 @@ async def fetch_tencent_fund_quote(client: httpx.AsyncClient, code: str) -> Quot
         raise ValueError(f"腾讯基金缺少有效净值: {code}")
     nav_date = str(parts[8] or "").strip()[:10] or None
     return Quote(
+        source="腾讯基金", estimated=est_price > 0,
         symbol=code,
         market="fund",
         name=name,
@@ -724,13 +731,14 @@ async def fetch_fund_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
                     jzrq = str(data.get("jzrq") or "").strip()
                     trade_date = gztime[:10] if len(gztime) >= 10 else (jzrq[:10] if len(jzrq) >= 10 else None)
                     return Quote(
+                        source="天天基金", estimated=price_raw == gsz, quote_time=gztime if price_raw == gsz else "",
                         symbol=code,
                         market="fund",
                         name=str(data.get("name") or code).strip(),
                         price=round(price, 4),
                         change_pct=round(change_pct, 2),
                         currency="CNY",
-                        date=trade_date,
+                        date=trade_date if price_raw == gsz else jzrq[:10] or None,
                     )
         except (httpx.TimeoutException, httpx.ConnectError):
             EASTMONEY_BREAKER.record_failure()
@@ -775,6 +783,7 @@ async def fetch_fund_quote(client: httpx.AsyncClient, symbol: str) -> Quote:
                     except httpx.HTTPError:
                         pass
                     return Quote(
+                        source="东方财富净值",
                         symbol=code,
                         market="fund",
                         name=fund_name,

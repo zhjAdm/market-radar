@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
+
 from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Request
 
+from ..providers import _em_client
 from .data import (
     DEFAULT_REAL_ETF_POOL,
     SnapshotStore,
@@ -14,6 +17,7 @@ from .data import (
     fetch_and_freeze_real_etf_snapshot,
 )
 from .engine import BacktestEngine, RunConfig
+from .watch import run_watch
 from .models import Board, CN_TZ, D, FillPriceMode
 from .repository import QuantRepository, render_markdown_report
 from .strategies_v01 import build_buy_and_hold_plan, build_regular_dca_plan
@@ -77,7 +81,7 @@ def build_quant_router(require_auth: Callable[[Request], dict]) -> APIRouter:
             )
         else:
             etf_pool = DEFAULT_REAL_ETF_POOL
-        client = request.app.state.engine.client
+        client = _em_client(request.app.state.engine.client)
         try:
             meta = await fetch_and_freeze_real_etf_snapshot(
                 client,
@@ -85,6 +89,7 @@ def build_quant_router(require_auth: Callable[[Request], dict]) -> APIRouter:
                 etf_pool=etf_pool,
                 days=days,
                 snapshot_id=body.get("snapshot_id"),
+                dividends=body.get("dividends"),
             )
         except Exception as exc:
             raise HTTPException(400, f"拉取真实 ETF 快照失败：{exc}") from None
@@ -233,7 +238,10 @@ def build_quant_router(require_auth: Callable[[Request], dict]) -> APIRouter:
         strategy_params_saved: dict[str, Any] = dict(params)
 
         try:
-            if strategy == "buy_and_hold":
+            if strategy == "watch_template":
+                report, strategy_params_saved = run_watch(snapshot, cfg, params)
+                verification_level = "L2"
+            elif strategy == "buy_and_hold":
                 raw_alloc = params.get("allocations") or {}
                 if not raw_alloc:
                     raise ValueError("buy_and_hold 必须提供 params.allocations")
@@ -279,6 +287,20 @@ def build_quant_router(require_auth: Callable[[Request], dict]) -> APIRouter:
                 verification_level = res["verification_level"]
                 extra_out["rebalance_log"] = res["rebalance_log"]
                 extra_out["unfilled_orders"] = res["unfilled_orders"]
+                if params.get("validate_tail"):
+                    days = sorted({d for iid, d in snapshot.bars if start_d <= d <= end_d
+                                   and (not pool or iid in pool)})
+                    if len(days) < 100:
+                        raise ValueError("留出验证至少需要 100 个交易日")
+                    cut = days[len(days) * 4 // 5]
+                    tail = run_etf_rotation_with_benchmark(
+                        snapshot, replace(cfg, start_date=cut), rot_cfg
+                    )["report"]
+                    report.metrics.update(holdout_start=cut.isoformat(),
+                                          holdout_return_pct=tail.metrics["total_return_pct"],
+                                          holdout_benchmark_pct=tail.metrics["benchmark_return_pct"],
+                                          holdout_excess_pct=tail.metrics["excess_return_pct"],
+                                          holdout_drawdown_pct=tail.metrics["max_drawdown_pct"])
 
             elif strategy == "smart_dca":
                 iid = str(params.get("instrument_id") or "")
@@ -329,6 +351,7 @@ def build_quant_router(require_auth: Callable[[Request], dict]) -> APIRouter:
         except Exception as exc:
             raise HTTPException(400, str(exc)) from None
 
+        report.metrics["snapshot_checksum"] = quality["checksum"]
         run_id = repo.save_run(
             report,
             strategy_name=strategy,

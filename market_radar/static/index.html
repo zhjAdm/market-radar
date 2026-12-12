@@ -48,6 +48,9 @@
           <button class="tab active" data-tab="holdings" data-title="我的持仓" type="button">
             <span class="nav-ico" aria-hidden="true">💼</span><span>我的持仓</span>
           </button>
+          <button class="tab" data-tab="tracking" data-title="跟踪与复盘" type="button">
+            <span class="nav-ico" aria-hidden="true">📈</span><span>跟踪与复盘</span>
+          </button>
           <button class="tab" data-tab="live" data-title="实时行情" type="button">
             <span class="nav-ico" aria-hidden="true">⚡</span><span>实时行情</span>
           </button>
@@ -236,6 +239,41 @@
       <div id="discover-list" class="grid"></div>
     </section>
 
+    <section id="tab-tracking" class="tab-panel" hidden>
+      <div class="card">
+        <div class="section-head">
+          <div><h2>资产与收益</h2><p class="muted">按币种独立统计，不含现金账户。每日用最新持仓报价更新。</p></div>
+          <button id="track-refresh" class="btn primary sm" type="button">更新日线与复盘</button>
+        </div>
+        <div id="track-assets"></div>
+        <p class="muted">已实现盈亏按保留的买卖流水和移动平均成本估算，包含已平仓做 T 收益。缺失或采集异常的持仓不计入市值。模拟净值从 1 起算，仅链接相邻两天共有持仓的价格变动，忽略当日交易时点、分红和费用。</p>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h2>模拟账户</h2>
+          <p class="muted">选用自选里的股票或 ETF 买卖策略。创建后固定参数，从下一交易日开始记录。收盘信号按下一根日线开盘成交，支持零碎份额，不连接券商。</p>
+        </div></div>
+        <form id="paper-form" class="form-stack">
+          <label>跟踪规则<select id="paper-rule" required></select></label>
+          <div class="row-3">
+            <label>模拟本金<input id="paper-initial" type="number" value="100000" min="1" max="10000000000" required></label>
+            <label>单边手续费（%）<input id="paper-fee" type="number" value="0.05" min="0" max="1" step="0.01" required></label>
+            <label>单边滑点（bp）<input id="paper-slip" type="number" value="5" min="0" max="500" required></label>
+          </div>
+          <button class="btn primary" id="paper-start">新建模拟账户</button>
+        </form>
+        <div id="track-paper"></div>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h2>AI 信号复盘</h2><p class="muted" id="track-usage"></p></div></div>
+        <div id="track-reviews"></div>
+        <p class="muted">取最近 200 条信号中通过审核且有参考价的记录。以信号后第 5 和 20 根已收盘日线计算涨跌，方向命中仅统计买卖类且绝对涨跌幅达到 0.05% 的样本。对照规则按信号前一日收盘是否高于 20 日均线判断方向。</p>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h2>行情质量与运行状态</h2><p id="track-ops" class="muted"></p></div></div>
+        <div id="track-health"></div>
+      </div>
+    </section>
+
     <section id="tab-quant" class="tab-panel" hidden>
       <div class="card">
         <div class="section-head">
@@ -259,6 +297,11 @@
             <button id="btn-quant-seed" class="btn ghost" type="button">重置受控样本</button>
           </div>
         </div>
+        <details><summary>拉取时附加 ETF 现金分红（可选）</summary>
+          <label>每行填写代码、除息日、每份税后现金。仅支持本次 ETF 池，未填写时不计算分红。
+            <textarea id="q-dividends" rows="3" placeholder="510300,YYYY-MM-DD,每份金额"></textarea>
+          </label>
+        </details>
         <div id="quant-degradation" class="rec-box neutral" hidden></div>
       </div>
 
@@ -273,6 +316,7 @@
             策略模板
             <select id="q-strategy">
               <option value="buy_and_hold">买入持有（三类资产组合 · L1）</option>
+              <option value="watch_template">自选策略 · 量化账本与持有基准</option>
               <option value="regular_dca">普通定投（含外部现金流 XIRR · L1）</option>
               <option value="etf_rotation">ETF 相对强弱轮动 + MA过滤（含 L2 基准）</option>
               <option value="smart_dca">智能定投（均线偏离 / 估值分位 · 含 L2 同额普通定投基准）</option>
@@ -320,7 +364,12 @@
           <div id="q-alloc-grid" class="row-2"></div>
         </div>
 
+        <div id="q-watch-box" hidden>
+          <label>快照中匹配的自选策略<select id="q-watch-rule"></select></label>
+          <p class="muted">按收盘信号在下一交易日模拟成交，采用量化账本的交易单位、费用和成交限制。研究记录与策略参数由本实例用户共享。</p>
+        </div>
         <div id="q-rot-box" hidden>
+          <label class="check"><input id="q-validate-tail" type="checkbox">另跑末段 20% 验证，保留前段指标预热（至少 100 个交易日）</label>
           <div class="row-3">
             <label>
               动量回看窗口（交易日）
@@ -886,6 +935,10 @@
             <input id="rule-cooldown" type="number" min="1" value="240">
           </label>
           <label>
+            回测滑点（bp）
+            <input id="rule-slip" type="number" min="0" max="500" value="5">
+          </label>
+          <label>
             回测单边手续费（%）
             <input id="rule-fee" type="number" min="0" max="1" step="0.01" value="0.05">
           </label>
@@ -1262,6 +1315,7 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=27"></script>
+  <script src="/static/app.js?v=28"></script>
+  <script src="/static/tracking.js?v=1"></script>
 </body>
 </html>

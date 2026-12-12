@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import hashlib
+from uuid import uuid4
 import json
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,8 @@ def validate_snapshot(snapshot: MarketDataSnapshot) -> QualityCheckResult:
 
     if has_proxy_nav_time:
         degradation.append("基金净值披露时刻采用保守代理（T 日 22:00，下一交易日盘前可用）")
+    if snapshot.data_nature == "historical":
+        degradation.append("未复权日线，仅计入导入的分红，请核对公司行动覆盖范围")
     if snapshot.data_nature == "synthetic":
         degradation.append("当前快照为受控合成/夹具样本，仅用于引擎与账本验证")
     if not any(
@@ -137,11 +140,14 @@ async def fetch_unadjusted_cn_bars(
     klines = ((resp.json() or {}).get("data") or {}).get("klines") or []
     out: list[DailyBar] = []
     prev_close: Decimal | None = None
+    now = datetime.now(CN_TZ)
     for row in klines:
         parts = str(row).split(",")
         if len(parts) < 6:
             continue
         d = date.fromisoformat(parts[0])
+        if d > now.date() or (d == now.date() and now.hour < 15):
+            continue
         o, c, h, l = D(parts[1]), D(parts[2]), D(parts[3]), D(parts[4])
         # EastMoney kline volume is in hands (100 shares)
         vol = D(parts[5]) * D("100") if parts[5] not in ("", "-") else ZERO
@@ -180,7 +186,7 @@ async def fetch_and_freeze_real_etf_snapshot(
     days: int = 1300,
     snapshot_id: str | None = None,
     bars_fetcher=fetch_unadjusted_cn_bars,
-    overwrite: bool = True,
+    dividends: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Fetch real unadjusted (fqt=0) daily bars for a controlled ETF pool and freeze as an immutable snapshot."""
     instruments: dict[str, Instrument] = {}
@@ -207,14 +213,24 @@ async def fetch_and_freeze_real_etf_snapshot(
     if not instruments:
         raise ValueError(f"未能获取任何真实 ETF 行情：{'; '.join(errors)}")
 
-    sid = snapshot_id or f"real_etf_unadj_{date.today().isoformat()}"
+    actions = {}
+    for row in dividends or []:
+        iid = "ETF:" + str(row["symbol"]).strip()
+        day = date.fromisoformat(row["ex_date"])
+        cash = D(row["cash_per_share"])
+        if (iid, day) not in bars or not cash.is_finite() or cash <= ZERO or (iid, day) in actions:
+            raise ValueError(f"分红重复、金额无效或缺少除息日行情 {iid} {day}")
+        actions[iid, day] = CorporateAction(f"{iid}_{day}", iid, day, CorporateActionType.CASH_DIVIDEND,
+                                            cash_per_share=cash)
+    sid = snapshot_id or f"real_etf_unadj_{date.today().isoformat()}_{uuid4().hex[:12]}"
     snap = MarketDataSnapshot(
         snapshot_id=sid,
         instruments=instruments,
         bars=bars,
+        corporate_actions=tuple(actions.values()),
         data_nature="historical",
     )
-    meta = store.save(snap, overwrite=overwrite)
+    meta = store.save(snap)
     meta["fetched_symbols"] = fetched_symbols
     meta["errors"] = errors
     return meta
@@ -409,7 +425,12 @@ class SnapshotStore:
             },
             "snapshot": body,
         }
-        path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = path.with_suffix(f".{uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
         return {"snapshot_id": snapshot.snapshot_id, "checksum": checksum, "path": str(path), "quality": envelope["quality"]}
 
     def load(self, snapshot_id: str) -> tuple[MarketDataSnapshot, dict[str, Any]]:
@@ -424,7 +445,7 @@ class SnapshotStore:
             raise ValueError(
                 f"Snapshot checksum mismatch for {snapshot_id}: expected {envelope['checksum']}, got {actual_checksum}"
             )
-        return snapshot_from_dict(body), envelope["quality"]
+        return snapshot_from_dict(body), {**envelope["quality"], "checksum": actual_checksum}
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -437,6 +458,8 @@ class SnapshotStore:
                         "snapshot_id": snap["snapshot_id"],
                         "data_nature": snap.get("data_nature", "synthetic"),
                         "checksum": env["checksum"],
+                        "first_bar": min((b["trade_date"] for b in snap.get("bars", [])), default=None),
+                        "last_bar": max((b["trade_date"] for b in snap.get("bars", [])), default=None),
                         "quality": env.get("quality", {}),
                         "instruments": [
                             {

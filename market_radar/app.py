@@ -1,6 +1,7 @@
 """FastAPI application for Market Radar."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 import hashlib
 import hmac
@@ -18,6 +19,7 @@ from . import __version__
 from .backtest import run_backtest
 from .brain import BrainScheduler, BrainStore, build_brain_router
 from .config import Config
+from .forward import maintenance, tracking_router
 from .engine import RadarEngine, market_status
 from .holidays import fetch_online_holidays, upcoming_holidays
 from .providers import (
@@ -137,12 +139,18 @@ def create_app(
         )
         app.state.brain_store = brain_store
         app.state.brain_scheduler = brain_scheduler
+        app.state.maintenance = {}
         if worker:
+            tracking_task = asyncio.create_task(maintenance(app))
             engine.start()
             brain_scheduler.start()
         try:
             yield
         finally:
+            if worker:
+                tracking_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await tracking_task
             await brain_scheduler.stop()
             await engine.stop()
             if owned_client:
@@ -914,6 +922,7 @@ def create_app(
         template = str(body.get("template") or "")
         try:
             params = normalize_params(template, body.get("params"))
+            slip = max(0.0, min(500.0, float(body.get("slippage_bps", 0))))
             fee = max(0.0, min(1.0, float(body.get("fee_pct", 0.05))))
         except (TypeError, ValueError) as exc:
             raise HTTPException(400, f"参数无效：{exc}") from None
@@ -921,7 +930,7 @@ def create_app(
         if not bars:
             raise HTTPException(400, "暂时无法获取该标的的历史日线，请稍后再试")
         try:
-            return run_backtest(template, bars, params, fee_pct=fee)
+            return run_backtest(template, bars, params, fee_pct=fee, slippage_bps=slip)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
@@ -1075,6 +1084,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(400, f"发送简报失败：{exc}") from None
 
+    app.include_router(tracking_router(require_auth))
     app.include_router(build_quant_router(require_auth))
     app.include_router(build_brain_router(require_auth))
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -1088,6 +1098,8 @@ def create_app(
     _index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     _index_html = re.sub(r'(/static/app\.css)(?:\?v=[^"]*)?', rf"\1?v={_css_v}", _index_html)
     _index_html = re.sub(r'(/static/app\.js)(?:\?v=[^"]*)?', rf"\1?v={_js_v}", _index_html)
+
+    _index_html = _index_html.replace("tracking.js?v=1", "tracking.js?v=" + _asset_hash("tracking.js"))
 
     @app.get("/")
     async def index():

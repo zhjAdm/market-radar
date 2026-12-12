@@ -262,6 +262,8 @@ class Store:
             """
         )
         self._migrate()
+        from .tracking import initialize
+        initialize(self.db)
 
     def _migrate(self):
         with self.db:
@@ -512,6 +514,9 @@ class Store:
             self.db.execute("DELETE FROM watchlist WHERE user_id=?", (int(user_id),))
             self.db.execute("DELETE FROM user_settings WHERE user_id=?", (int(user_id),))
             self.db.execute("DELETE FROM alert_history WHERE user_id=?", (int(user_id),))
+            self.db.execute("DELETE FROM paper_days WHERE account IN (SELECT id FROM paper_accounts WHERE uid=?)", (user_id,))
+            for table in ("quote_health", "portfolio_days", "paper_accounts"):
+                self.db.execute(f"DELETE FROM {table} WHERE uid=?", (user_id,))
             cur = self.db.execute("DELETE FROM users WHERE id=?", (int(user_id),))
         return cur.rowcount > 0
 

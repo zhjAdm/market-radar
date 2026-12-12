@@ -2,10 +2,10 @@
 
 Two views are produced:
 1. Signal study: forward returns N bars after each signal vs the unconditional baseline.
-2. Long-only pair test (templates with both buy and sell signals): enter at the close
-   of a buy signal, exit at the close of a sell signal, with a flat per-side fee.
+2. Long-only pair test (templates with both buy and sell signals): execute at the following
+   bar open, with a flat per-side fee.
 
-Deliberately simple: no slippage model, no position sizing, no shorting.
+Deliberately simple: no position sizing, no shorting.
 """
 
 from statistics import median
@@ -65,6 +65,7 @@ def run_backtest(
     *,
     horizons: tuple[int, ...] = DEFAULT_HORIZONS,
     fee_pct: float = 0.05,
+    slippage_bps: float = 0,
 ) -> dict:
     tpl = TEMPLATES[template_key]
     n = len(bars)
@@ -134,42 +135,51 @@ def run_backtest(
     buy_keys = [s.key for s in tpl.signals if s.side == "buy"]
     sell_keys = [s.key for s in tpl.signals if s.side == "sell"]
     if buy_keys and sell_keys:
-        result["pair"] = _pair_test(bars, events, buy_keys, sell_keys, fee_pct)
+        result["pair"] = _pair_test(bars, events, buy_keys, sell_keys, fee_pct, slippage_bps)
+        split = n * 4 // 5
+        tail_events = compute_events(template_key, bars, params, split) if tpl.stateful else events
+        result["holdout"] = _pair_test(bars, tail_events, buy_keys, sell_keys, fee_pct, slippage_bps, split)
+        result["holdout"]["start"] = bars[split].date
     return result
 
 
-def _pair_test(bars, events, buy_keys, sell_keys, fee_pct: float) -> dict:
-    n = len(bars)
-    closes = [b.close for b in bars]
-    fee = fee_pct / 100.0
-    buy = [any(events[k][i] for k in buy_keys) for i in range(n)]
-    sell = [any(events[k][i] for k in sell_keys) for i in range(n)]
+def fill_open(cash, units, side, price, fee_pct, slippage_bps):
+    """Fractional long-only model shared with forward paper portfolios."""
+    fee = fee_pct / 100
+    slip = slippage_bps / 10000
+    if side == "buy" and not units and cash > 0:
+        px = price * (1 + slip)
+        return 0.0, cash / (px * (1 + fee)), px
+    if side == "sell" and units > 0:
+        px = price * (1 - slip)
+        return units * px * (1 - fee), 0.0, px
+    return cash, units, None
 
+
+def _pair_test(bars, events, buy_keys, sell_keys, fee_pct, slippage_bps=0, start=0):
+    n = len(bars) - start
+    closes = [b.close for b in bars[start:]]
     cash, units = 1.0, 0.0
     entry_price, entry_date, entry_value = 0.0, "", 0.0
     equity: list[float] = []
     trades = []
     in_market_bars = 0
-    for i in range(n):
-        c = closes[i]
-        if units == 0 and buy[i]:
-            entry_value = cash
-            units = cash * (1 - fee) / c
-            cash = 0.0
-            entry_price, entry_date = c, bars[i].date
-        elif units > 0 and sell[i]:
-            cash = units * c * (1 - fee)
-            trades.append(
-                {
-                    "entry_date": entry_date,
-                    "entry": entry_price,
-                    "exit_date": bars[i].date,
-                    "exit": c,
-                    "ret": _r(_pct(entry_value, cash)),
-                    "open": False,
-                }
-            )
-            units = 0.0
+    for i in range(start, len(bars)):
+        c = bars[i].close
+        if i > start and bars[i].open > 0:
+            keys = sell_keys if units else buy_keys
+            if any(events[k][i - 1] for k in keys):
+                side = "sell" if units else "buy"
+                before = cash
+                cash, units, px = fill_open(cash, units, side, bars[i].open, fee_pct, slippage_bps)
+                if side == "buy":
+                    entry_price, entry_date, entry_value = px, bars[i].date, before
+                else:
+                    trades.append({
+                        "entry_date": entry_date, "entry": entry_price,
+                        "exit_date": bars[i].date, "exit": px,
+                        "ret": _r(_pct(entry_value, cash)), "open": False,
+                    })
         if units > 0:
             in_market_bars += 1
         equity.append(cash + units * c)
@@ -187,7 +197,11 @@ def _pair_test(bars, events, buy_keys, sell_keys, fee_pct: float) -> dict:
         )
 
     total = (equity[-1] - 1.0) * 100.0
-    bh_equity = [c / closes[0] for c in closes]
+    first = next((i for i in range(1, n) if bars[start + i].open > 0), None)
+    if first is None:
+        raise ValueError("基准区间没有有效开盘价")
+    _, bh_units, _ = fill_open(1.0, 0, "buy", bars[start + first].open, fee_pct, slippage_bps)
+    bh_equity = [1.0] * first + [c * bh_units for c in closes[first:]]
     bh_total = (bh_equity[-1] - 1.0) * 100.0
     closed = [t for t in trades if not t["open"]]
     wins = sum(1 for t in closed if t["ret"] > 0)
@@ -201,6 +215,9 @@ def _pair_test(bars, events, buy_keys, sell_keys, fee_pct: float) -> dict:
         "max_drawdown": _r(_max_drawdown(equity)),
         "exposure": _r(in_market_bars / n * 100.0, 1),
         "fee_pct": fee_pct,
+        "slippage_bps": slippage_bps,
+        "fill_mode": "next_open",
+        "excess_pct": _r(total - bh_total),
         "buy_hold": {
             "total_return": _r(bh_total),
             "cagr": _r(_cagr(bh_total, n)),

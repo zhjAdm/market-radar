@@ -912,6 +912,7 @@ async function loadState() {
   state = await api("/api/state");
   showApp();
   renderAll();
+  if (!$("tab-tracking").hidden) await loadTracking();
 }
 
 function openModal(item = {}, isNew = true) {
@@ -958,7 +959,9 @@ document.querySelectorAll(".tab").forEach((btn) => {
       p.hidden = p.id !== `tab-${target}`;
     });
     closeMobileSidebar();
-    if (target === "discover") {
+    if (target === "tracking") {
+      loadTracking();
+    } else if (target === "discover") {
       loadFundRotation(false);
       loadDiscover(false);
     } else if (target === "quant") {
@@ -1606,6 +1609,7 @@ $("btn-backtest").addEventListener("click", async () => {
         template: $("rule-template").value,
         params: collectParams(),
         fee_pct: Number($("rule-fee").value || 0),
+        slippage_bps: Number($("rule-slip").value || 0),
       }),
     });
     renderBacktest(res);
@@ -1694,8 +1698,10 @@ function renderBacktest(res) {
     box.appendChild(sum);
     const note = document.createElement("p");
     note.className = "muted";
-    note.textContent = `买卖对回测：买入信号收盘进场、卖出信号收盘离场，仅做多，单边手续费 ${p.fee_pct}%，不含滑点。`;
+    note.textContent = `信号后下一根日线开盘模拟成交，允许零碎份额。单边手续费 ${p.fee_pct}%，滑点 ${p.slippage_bps} bp。持有基准按同样成本入场。`;
     box.appendChild(note);
+    const h = res.holdout;
+    if (h) sum.append(statBox("末段 20% 独立起算", fmtPct(h.total_return), `${h.start} 起 · 基准 ${fmtPct(h.buy_hold.total_return)} · 超额 ${fmtPct(h.excess_pct)}`));
     if (p.recent_trades.length) {
       box.appendChild(makeTable(
         ["进场日", "进场价", "离场日", "离场价", "收益"],
@@ -1770,7 +1776,7 @@ const QUANT_ASSET_LABELS = {
 const QUANT_NATURE_LABELS = {
   synthetic: "合成 / 受控夹具数据（非实盘历史）",
   simulated: "仿真前向数据",
-  historical: "获授权真实历史数据",
+  historical: "历史行情",
 };
 
 function currentQuantSnapshot() {
@@ -1805,6 +1811,19 @@ function renderQuantSnapshotMeta() {
   }
 
   const insts = snap.instruments || [];
+  const ruleSelect = $("q-watch-rule");
+  ruleSelect.replaceChildren();
+  for (const r of state.rules || []) {
+    const item = state.items.find((i) => i.id === r.item_id && i.market === "cn");
+    const tpl = (state.templates || []).find((t) => t.key === r.template);
+    if (!item || !tpl || !["buy", "sell"].every((side) => tpl.signals.some((s) => s.side === side))) continue;
+    const inst = insts.find((i) => i.symbol === item.symbol && ["etf", "a_share"].includes(i.asset_class));
+    if (!inst) continue;
+    const opt = new Option(`${item.symbol} · ${r.description} #${r.id}`, r.id);
+    opt.dataset.instrument = inst.instrument_id;
+    ruleSelect.add(opt);
+  }
+  if (!ruleSelect.length) ruleSelect.add(new Option("请先对快照内的标的添加双向自选策略", ""));
   allocGrid.replaceChildren();
   dcaSel.replaceChildren();
   const defaultW = insts.length ? (1 / insts.length).toFixed(2) : "0";
@@ -1815,7 +1834,7 @@ function renderQuantSnapshotMeta() {
     lbl.textContent = `${inst.instrument_id}（${tag}${sc}）权重`;
     const inp = document.createElement("input");
     inp.type = "number";
-    inp.step = "0.05";
+    inp.step = "any";
     inp.min = "0";
     inp.max = "1";
     inp.value = defaultW;
@@ -1964,6 +1983,7 @@ function renderQuantRunDetail(run) {
     bmBox.style.margin = "10px 0";
     const bits = [`L2 基准对照：${m.benchmark_name}`];
     if (m.benchmark_return_pct != null) bits.push(`基准收益 ${fmtPct(m.benchmark_return_pct)}`);
+    if (m.holdout_start) bits.push(`末段 20% 自 ${m.holdout_start} 独立起算 · 收益 ${fmtPct(m.holdout_return_pct)} · 基准 ${fmtPct(m.holdout_benchmark_pct)} · 回撤 ${fmtPct(m.holdout_drawdown_pct)}`);
     if (m.excess_return_pct != null) bits.push(`超额收益 ${fmtPct(m.excess_return_pct)}`);
     if (m.benchmark_xirr_pct != null) bits.push(`基准 XIRR ${fmtPct(m.benchmark_xirr_pct)}`);
     if (m.xirr_excess_pct != null) bits.push(`XIRR 超额 ${fmtPct(m.xirr_excess_pct)}`);
@@ -2161,7 +2181,11 @@ async function loadQuantLab() {
 $("q-snapshot")?.addEventListener("change", () => {
   renderQuantSnapshotMeta();
   const sid = $("q-snapshot").value;
-  if (sid.startsWith("v02_") || sid.startsWith("v03_")) {
+  const selected = quantState.snapshots.find((s) => s.snapshot_id === sid);
+  if (selected?.data_nature === "historical" && selected.first_bar) {
+    $("q-start-date").value = selected.first_bar;
+    $("q-end-date").value = selected.last_bar;
+  } else if (sid.startsWith("v02_") || sid.startsWith("v03_")) {
     $("q-start-date").value = "2026-01-05";
     $("q-end-date").value = "2026-06-30";
   } else {
@@ -2174,6 +2198,7 @@ $("q-strategy")?.addEventListener("change", (e) => {
   const st = e.target.value;
   $("q-bh-box").hidden = st !== "buy_and_hold";
   $("q-rot-box").hidden = st !== "etf_rotation";
+  $("q-watch-box").hidden = st !== "watch_template";
   $("q-mf-box").hidden = st !== "multifactor_a_share";
   $("q-dca-box").hidden = st !== "regular_dca" && st !== "smart_dca";
   $("q-sdca-mode-wrap").hidden = st !== "smart_dca";
@@ -2184,7 +2209,7 @@ $("q-strategy")?.addEventListener("change", (e) => {
   }
   if (st === "etf_rotation") {
     const v2 = quantState.snapshots.find((s) => s.snapshot_id.startsWith("v02_"));
-    if (v2) {
+    if (v2 && !quantState.snapshots.some((s) => s.snapshot_id === $("q-snapshot").value && s.data_nature === "historical")) {
       $("q-snapshot").value = v2.snapshot_id;
       $("q-start-date").value = "2026-01-05";
       $("q-end-date").value = "2026-06-30";
@@ -2208,13 +2233,18 @@ $("btn-quant-fetch-real")?.addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "拉取中…";
   try {
-    const res = await api("/api/quant/snapshots/fetch-real-etf", { method: "POST", body: JSON.stringify({ days: 1300 }) });
+    const dividends = $("q-dividends").value.trim().split(/\r?\n/).filter(Boolean).map((line) => {
+      const [symbol, ex_date, cash_per_share] = line.split(",").map((v) => v.trim());
+      return { symbol, ex_date, cash_per_share };
+    });
+    const res = await api("/api/quant/snapshots/fetch-real-etf", { method: "POST", body: JSON.stringify({ days: 1300, dividends }) });
     const s = res.snapshot || {};
     toast(`已冻结真实未复权 ETF 快照：${s.snapshot_id}（${(s.fetched_symbols || []).length} 只）`);
     await loadQuantLab();
     if (s.snapshot_id) {
       $("q-snapshot").value = s.snapshot_id;
-      renderQuantSnapshotMeta();
+      $("q-snapshot").dispatchEvent(new Event("change"));
+      if (s.errors?.length) toast(s.errors.join(" · "), true);
     }
   } catch (err) {
     toast(err.message, true);
@@ -2252,7 +2282,12 @@ $("quant-run-form")?.addEventListener("submit", async (e) => {
       slippage_bps: $("q-slippage-bps")?.value || "0",
       params: {},
     };
-    if (strategy === "buy_and_hold") {
+    if (strategy === "watch_template") {
+      const opt = $("q-watch-rule").selectedOptions[0];
+      const r = (state.rules || []).find((v) => v.id === Number(opt?.value));
+      if (!r) throw new Error("未找到匹配的自选策略");
+      payload.params = { instrument_id: opt.dataset.instrument, template: r.template, settings: r.params };
+    } else if (strategy === "buy_and_hold") {
       const allocations = {};
       document.querySelectorAll("#q-alloc-grid input[data-alloc-id]").forEach((inp) => {
         const v = Number(inp.value);
@@ -2261,6 +2296,7 @@ $("quant-run-form")?.addEventListener("submit", async (e) => {
       payload.params = { allocations };
     } else if (strategy === "etf_rotation") {
       payload.params = {
+        validate_tail: $("q-validate-tail").checked,
         lookback_days: Number($("q-rot-lookback").value || 20),
         top_k: Number($("q-rot-topk").value || 2),
         ma_trend_filter: Number($("q-rot-ma").value || 0),
