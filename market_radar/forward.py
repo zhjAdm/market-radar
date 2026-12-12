@@ -8,6 +8,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from . import experience
 from .backup import backup
 from .backtest import fill_open
 from .strategies import TEMPLATES, compute_events, is_template_applicable
@@ -91,8 +92,14 @@ async def refresh_tracking(app, uid, now, force=False):
     for s in app.state.brain_store.list_signals(uid, 200):
         if now.timestamp() - s["created_at"] < 60 * 86400:
             keys.add((s["symbol"], s["market"]))
-    for key in sorted(keys):
+    assets = experience.universe(store, uid)
+    for key in sorted(keys | assets):
         await engine.history.get_bars(*key, force=force)
+        if key in assets:
+            try:
+                await experience.research(store, uid, *key, now)
+            except Exception:
+                log.exception("Automatic research failed for user %s, %s", uid, key)
     for a in active:
         # A manual refresh may race the worker or a stop request during HTTP I/O.
         current = store.db.execute("SELECT * FROM paper_accounts WHERE id=? AND uid=? AND active=1",
@@ -142,9 +149,12 @@ def tracking_router(require_auth):
               SELECT symbol,market FROM watchlist WHERE user_id=?
               UNION SELECT symbol,market FROM holdings WHERE user_id=?)
             ORDER BY fetched DESC""", (uid, uid, uid))]
+        now = datetime.now(state.engine.tz)
+        review = reviews(store, state.brain_store, uid, now)
         return dict(portfolio=groups, quality=quality, last_cycle=state.engine.last_run_at,
                     maintenance=dict(state.maintenance, poll=state.engine.poll_status) if user["role"] == "admin" else None,
-                    reviews=reviews(store, state.brain_store, uid, datetime.now(state.engine.tz)),
+                    journal=experience.journal(store, uid, now, experience.ai_lessons(review["rows"])),
+                    reviews=review,
                     choices=list(choices(store, uid)), accounts=accounts(store, uid))
 
     @router.post("/refresh")

@@ -515,7 +515,7 @@ class Store:
             self.db.execute("DELETE FROM user_settings WHERE user_id=?", (int(user_id),))
             self.db.execute("DELETE FROM alert_history WHERE user_id=?", (int(user_id),))
             self.db.execute("DELETE FROM paper_days WHERE account IN (SELECT id FROM paper_accounts WHERE uid=?)", (user_id,))
-            for table in ("quote_health", "portfolio_days", "paper_accounts"):
+            for table in ("quote_health", "portfolio_days", "paper_accounts", "research_days"):
                 self.db.execute(f"DELETE FROM {table} WHERE uid=?", (user_id,))
             cur = self.db.execute("DELETE FROM users WHERE id=?", (int(user_id),))
         return cur.rowcount > 0

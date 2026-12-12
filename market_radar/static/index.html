@@ -249,7 +249,23 @@
         <p class="muted">已实现盈亏按保留的买卖流水和移动平均成本估算，包含已平仓做 T 收益。缺失或采集异常的持仓不计入市值。模拟净值从 1 起算，仅链接相邻两天共有持仓的价格变动，忽略当日交易时点、分红和费用。</p>
       </div>
       <div class="card">
-        <div class="section-head"><div><h2>模拟账户</h2>
+        <div class="section-head"><div><h2>自动回测与历史经验</h2>
+          <p class="muted">启用的持仓和自选自动参与。每个标的有新收盘日线时更新，信号冲突时保留分歧。展开查看判断依据与后续表现。</p>
+        </div></div>
+        <div id="track-journal"></div>
+        <p class="muted">回测使用最近至多 500 根日线，下一根开盘成交，单边手续费 0.05%、滑点 5 bp。经验来自实际记录后的价格变化，按方向和周期分别累计，满 10 个样本才提供给已配置的 AI 参考。</p>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h2>AI 信号复盘</h2><p class="muted" id="track-usage"></p></div></div>
+        <div id="track-reviews"></div>
+        <p class="muted">取最近 200 条信号中通过审核且有参考价的记录。以信号后第 5 和 20 根已收盘日线计算涨跌，方向命中仅统计买卖类且绝对涨跌幅达到 0.05% 的样本。对照规则按信号前一日收盘是否高于 20 日均线判断方向。</p>
+      </div>
+      <div class="card">
+        <div class="section-head"><div><h2>行情质量与运行状态</h2><p id="track-ops" class="muted"></p></div></div>
+        <div id="track-health"></div>
+      </div>
+      <details class="card"><summary>模拟账户（可选）</summary>
+        <div class="section-head"><div>
           <p class="muted">选用自选里的股票或 ETF 买卖策略。创建后固定参数，从下一交易日开始记录。收盘信号按下一根日线开盘成交，支持零碎份额，不连接券商。</p>
         </div></div>
         <form id="paper-form" class="form-stack">
@@ -262,16 +278,7 @@
           <button class="btn primary" id="paper-start">新建模拟账户</button>
         </form>
         <div id="track-paper"></div>
-      </div>
-      <div class="card">
-        <div class="section-head"><div><h2>AI 信号复盘</h2><p class="muted" id="track-usage"></p></div></div>
-        <div id="track-reviews"></div>
-        <p class="muted">取最近 200 条信号中通过审核且有参考价的记录。以信号后第 5 和 20 根已收盘日线计算涨跌，方向命中仅统计买卖类且绝对涨跌幅达到 0.05% 的样本。对照规则按信号前一日收盘是否高于 20 日均线判断方向。</p>
-      </div>
-      <div class="card">
-        <div class="section-head"><div><h2>行情质量与运行状态</h2><p id="track-ops" class="muted"></p></div></div>
-        <div id="track-health"></div>
-      </div>
+      </details>
     </section>
 
     <section id="tab-quant" class="tab-panel" hidden>

@@ -10,6 +10,10 @@ from .providers import CN_TZ
 
 def initialize(db):
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS research_days(
+            uid INTEGER REFERENCES users(id) ON DELETE CASCADE, symbol TEXT, market TEXT, day TEXT,
+            recorded REAL, price REAL, direction TEXT, studies TEXT, first_day TEXT, bars INTEGER,
+            change5 REAL, change20 REAL, PRIMARY KEY(uid,symbol,market,day));
         CREATE TABLE IF NOT EXISTS quote_health(
             uid INTEGER REFERENCES users(id) ON DELETE CASCADE, symbol TEXT, market TEXT,
             source TEXT, trade_date TEXT, quote_time TEXT, estimated INTEGER, fetched REAL,

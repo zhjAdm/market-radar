@@ -10,6 +10,8 @@ from typing import Any
 
 from .. import indicators
 from ..engine import market_status
+from ..experience import ai_lessons, recall
+from ..tracking import reviews
 from ..history import merge_live_bar
 from ..providers import MARKETS, Quote, compute_percentile
 from ..recommend import diagnose_losing_holding, enrich_intraday_snapshot, evaluate_intraday_t, score_item
@@ -796,7 +798,18 @@ async def run_committee_decision(
     if not context.get("assets"):
         raise ValueError("当前没有可分析的标的，请先在「我的持仓」或「自选监控」中添加标的")
 
+    review = reviews(radar_store, brain_store, user_id, _now_local(radar_engine.config.timezone_offset_hours))
+    previous = ai_lessons(review["rows"])
+    for asset in context["assets"]:
+        lessons = recall(radar_store.db, user_id, asset["symbol"], asset["market"])
+        lessons.extend(previous.get((asset["symbol"], asset["market"]), []))
+        eligible = [lesson for lesson in lessons if lesson["samples"] >= 10]
+        if eligible:
+            asset["historical_outcomes"] = eligible
     context_text = json.dumps(context, ensure_ascii=False)
+    if any(a.get("historical_outcomes") for a in context["assets"]):
+        context_text += ("\n历史统计为同标的规则信号（rules）和 AI 意见（ai）的事后观察，不代表真实交易。"
+                         "均值是标的涨跌，样本可能重叠。仅用于提示不确定性，不能据此放宽风控。")
     guardrail_summary = json.dumps(
         {
             "min_confidence": brain_cfg.get("min_confidence", 0.65),

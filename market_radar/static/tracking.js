@@ -115,13 +115,14 @@ function renderTrackingReviews(r) {
 }
 
 async function loadTracking() {
-  for (const id of ["track-assets", "track-paper", "track-reviews", "track-health", "paper-rule", "track-ops", "track-usage"]) {
+  for (const id of ["track-assets", "track-journal", "track-paper", "track-reviews", "track-health", "paper-rule", "track-ops", "track-usage"]) {
     $(id).replaceChildren();
   }
   $("paper-start").disabled = true;
   try {
     const data = await api("/api/tracking");
     renderTrackingAssets(data.portfolio);
+    renderJournal(data.journal || []);
     renderPaper(data);
     renderTrackingReviews(data.reviews);
     const m = data.maintenance;
@@ -158,3 +159,39 @@ $("paper-form").onsubmit = (e) => {
   trackingPost($("paper-start"), "/paper", { rule_id: Number($("paper-rule").value),
     initial: Number($("paper-initial").value), fee: Number($("paper-fee").value), slip: Number($("paper-slip").value) });
 };
+
+function renderJournal(items) {
+  const root = $("track-journal");
+  root.replaceChildren();
+  if (!items.length) root.append(trackText("添加并启用持仓或自选后自动开始，无需配置策略。"));
+  const labels = { buy: "偏强", sell: "偏弱", none: "无新信号", mixed: "信号分歧" };
+  for (const item of items) {
+    const row = document.createElement("details");
+    const head = document.createElement("summary");
+    const latest = item.history[0];
+    const progress = item.available < item.minimum ? `日线 ${item.available}/${item.minimum}` : "等待有效日线或下次更新";
+    const verdict = latest ? `${item.day} · ${labels[item.direction]} ${latest.reasons.join("、")}` : progress;
+    head.textContent = `${item.market.toUpperCase()} · ${item.symbol}　${verdict}`;
+    row.append(head);
+    root.append(row);
+    if (latest) {
+      row.append(trackText(`${item.first_day} 至 ${item.day} · ${item.bars} 根日线 · 持有基准 ${fmtPct(item.studies[0].benchmark)}`),
+        makeTable(["策略", "最新信号", "已平仓", "收益", "最大回撤", "末段 20% 超额", "末段平仓"],
+          item.studies.map((s) => [s.name, s.signals.join("、") || "—", s.closed, fmtPct(s.change),
+            fmtPct(s.drawdown), fmtPct(s.tail_excess), s.tail_closed])));
+    } else {
+      row.append(trackText(`最新完整日线 ${item.last_bar || "暂无"}。少于 120 根或距今超过 7 天时不生成新判断。`));
+    }
+    if (item.lessons.length) {
+      row.append(trackText("同标的历史经验", "sub-head"));
+      for (const l of item.lessons) {
+        const source = l.source === "ai" ? "AI" : "规则";
+        const scope = l.samples < 10 ? "样本不足，仅展示" : "可供 AI 参考";
+        row.append(trackText(`${source} 判断${labels[l.direction]}后 ${l.bars} 日，方向命中 ${l.hits}/${l.samples}，标的平均涨跌 ${fmtPct(l.mean_change_pct)}。 ${scope}`));
+      }
+    } else row.append(trackText("尚无到期的方向判断，继续积累样本。"));
+    if (latest) row.append(makeTable(["判断日", "方向", "依据", "收盘价", "5 日涨跌", "20 日涨跌"],
+      item.history.map((r) => [r.day, labels[r.direction], r.reasons.join("、") || "—", fmtNum(r.price),
+        fmtPct(r.change5), fmtPct(r.change20)])));
+  }
+}
