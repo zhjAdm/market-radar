@@ -619,7 +619,8 @@ def configure_cn_provider(
     if proxy:
         _EM_PROXY_CLIENT = httpx.AsyncClient(
             proxy=proxy,
-            timeout=FUND_FAST_TIMEOUT,
+            timeout=httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=25.0),
+            limits=httpx.Limits(max_connections=60, max_keepalive_connections=15, keepalive_expiry=20.0),
         )
     else:
         _EM_PROXY_CLIENT = None

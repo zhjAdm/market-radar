@@ -53,8 +53,8 @@ def _in_regular_hours(market: str, now_dt: datetime) -> bool:
     if market == "fund":
         if wd >= 5:
             return False
-        # Intraday estimate (09:30-15:10) + evening official NAV publish window (20:00-22:30).
-        return (930 <= hhmm <= 1510) or (2000 <= hhmm <= 2230)
+        # Domestic mutual funds accept same-day orders before 15:00 Beijing time.
+        return 930 <= hhmm <= 1500
     if market == "hk":
         if wd >= 5:
             return False
@@ -75,6 +75,28 @@ def _in_regular_hours(market: str, now_dt: datetime) -> bool:
         return False
     if wd == 0 and hhmm < 600:
         return False
+    return True
+
+
+def is_fund_nav_sync_window(
+    now_dt: datetime,
+    custom_holidays: dict | None = None,
+    respect_holidays: bool = True,
+    synced_holidays: dict | None = None,
+) -> bool:
+    """Return True during the evening official NAV publish window (20:00-22:30 CST on CN trading days).
+
+    Used to silently refresh fund NAVs and holding P&L without emitting trade alerts or AI decisions.
+    """
+    if now_dt.weekday() >= 5:
+        return False
+    hhmm = now_dt.hour * 100 + now_dt.minute
+    if not (2000 <= hhmm <= 2230):
+        return False
+    if respect_holidays:
+        trade_day = market_trade_date("fund", now_dt)
+        if get_holiday_name("fund", trade_day, custom_holidays, synced_holidays) is not None:
+            return False
     return True
 
 
@@ -738,6 +760,7 @@ class RadarEngine:
                 continue
             if markets is not None and item["market"] not in markets:
                 continue
+            silent_nav_sync = False
             if not force:
                 if respect_hours:
                     if not is_market_open(
@@ -747,7 +770,15 @@ class RadarEngine:
                         respect_holidays=respect_holidays,
                         synced_holidays=synced_holidays,
                     ):
-                        continue
+                        if item["market"] == "fund" and is_fund_nav_sync_window(
+                            now_dt,
+                            custom_holidays=custom_holidays,
+                            respect_holidays=respect_holidays,
+                            synced_holidays=synced_holidays,
+                        ):
+                            silent_nav_sync = True
+                        else:
+                            continue
                 elif respect_holidays:
                     trade_day = market_trade_date(item["market"], now_dt)
                     if get_holiday_name(item["market"], trade_day, custom_holidays, synced_holidays) is not None:
@@ -783,6 +814,20 @@ class RadarEngine:
             bars, snap = bars_cache[key]
             item_uid = int(item.get("user_id") or 1)
             u_settings = _get_user_settings(item_uid)
+
+            if silent_nav_sync:
+                self.store.update_quote(
+                    item["id"],
+                    name=quote.name,
+                    price=quote.price,
+                    change_pct=quote.change_pct,
+                    pe=quote.pe,
+                    pb=quote.pb,
+                    percentile=quote.percentile,
+                    currency=quote.currency,
+                )
+                self.store.set_indicators(item["id"], snap)
+                continue
 
             alerts, new_grid_level = evaluate_rules(item, quote, snap=snap)
             self.store.update_quote(
@@ -1018,6 +1063,7 @@ class RadarEngine:
                 continue
             if markets is not None and h["market"] not in markets:
                 continue
+            silent_nav_sync = False
             if not force:
                 if respect_hours:
                     if not is_market_open(
@@ -1027,7 +1073,15 @@ class RadarEngine:
                         respect_holidays=respect_holidays,
                         synced_holidays=synced_holidays,
                     ):
-                        continue
+                        if h["market"] == "fund" and is_fund_nav_sync_window(
+                            now_dt,
+                            custom_holidays=custom_holidays,
+                            respect_holidays=respect_holidays,
+                            synced_holidays=synced_holidays,
+                        ):
+                            silent_nav_sync = True
+                        else:
+                            continue
                 elif respect_holidays:
                     trade_day = market_trade_date(h["market"], now_dt)
                     if get_holiday_name(h["market"], trade_day, custom_holidays, synced_holidays) is not None:
@@ -1071,6 +1125,8 @@ class RadarEngine:
                 name=quote.name,
                 currency=quote.currency,
             )
+            if silent_nav_sync:
+                continue
             updated = self.store.get_holding(h["id"])
             if not updated:
                 continue
@@ -1108,12 +1164,14 @@ class RadarEngine:
                     ))
             if (
                 dd_peak is not None
+                and pnl_pct > 0
                 and updated.get("trailing_stop_pct") is not None
                 and updated.get("peak_price")
-                and float(updated["peak_price"]) > float(updated["avg_cost"])
+                and float(updated["peak_price"]) > float(updated["avg_cost"]) > 0
             ):
                 ts = abs(float(updated["trailing_stop_pct"]))
-                if dd_peak >= ts:
+                peak_gain_pct = (float(updated["peak_price"]) / float(updated["avg_cost"]) - 1.0) * 100.0
+                if peak_gain_pct >= max(ts, 5.0) and dd_peak >= ts:
                     h_alerts.append((
                         "trailing_stop",
                         "移动止盈",

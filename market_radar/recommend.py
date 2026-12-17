@@ -47,6 +47,77 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
+_DEFENSIVE_KEYWORDS = (
+    "红利",
+    "低波",
+    "低波动",
+    "银行",
+    "央企",
+    "国债",
+    "短债",
+    "政金债",
+    "债",
+    "货币",
+    "黄金",
+    "电力",
+    "水电",
+    "公用",
+)
+
+
+def classify_holding_profile(holding: dict, snap: dict | None = None) -> dict:
+    """Classify a holding's asset style and compute volatility-adaptive risk parameters."""
+    snap = snap or {}
+    name = str(holding.get("name") or "")
+    market = str(holding.get("market") or "cn").lower()
+    ann_vol = snap.get("ann_vol_1y")
+    atr_pct = snap.get("atr_pct")
+    dd_52w = snap.get("drawdown_52w")
+    max_dd_1y = snap.get("max_dd_1y")
+
+    name_defensive = any(kw in name for kw in _DEFENSIVE_KEYWORDS)
+    low_vol_signal = ann_vol is not None and float(ann_vol) <= 18.0 and (max_dd_1y is None or float(max_dd_1y) >= -15.0)
+    high_vol_signal = (
+        (ann_vol is not None and float(ann_vol) >= 35.0)
+        or (atr_pct is not None and float(atr_pct) >= 3.5)
+        or (dd_52w is not None and float(dd_52w) <= -30.0)
+    )
+
+    if high_vol_signal and not name_defensive:
+        style = "high_vol"
+        style_label = "高波周期/弹性"
+        vol = float(ann_vol) if ann_vol is not None else 45.0
+        tp = round(_clamp(vol * 0.45, 18.0, 30.0), 1)
+        sl = round(_clamp(vol * 0.22, 10.0, 15.0), 1)
+        ts = round(_clamp(vol * 0.16, 6.0, 10.0), 1)
+        arm = round(max(8.0, ts), 1)
+    elif name_defensive or low_vol_signal:
+        style = "defensive_dividend"
+        style_label = "红利/低波稳健"
+        vol = float(ann_vol) if ann_vol is not None else (12.0 if market == "fund" else 18.0)
+        tp = round(_clamp(vol * 0.75, 8.0, 14.0), 1)
+        sl = round(_clamp(vol * 0.45, 5.0, 8.0), 1)
+        ts = round(_clamp(vol * 0.30, 3.0, 5.0), 1)
+        arm = round(max(5.0, ts), 1)
+    else:
+        style = "balanced"
+        style_label = "常规均衡"
+        tp, sl, ts, arm = 15.0, 8.0, 5.0, 6.0
+
+    return {
+        "style": style,
+        "style_label": style_label,
+        "ann_vol_1y": round(float(ann_vol), 1) if ann_vol is not None else None,
+        "atr_pct": round(float(atr_pct), 2) if atr_pct is not None else None,
+        "suggested_risk_params": {
+            "take_profit_pct": tp,
+            "stop_loss_pct": sl,
+            "trailing_stop_pct": ts,
+            "trailing_arm_pct": arm,
+        },
+    }
+
+
 def score_item(
     percentile: float | None,
     snap: dict | None,
@@ -99,6 +170,25 @@ def score_item(
             long_score = -10.0
             long_zone = "high_mid"
             reasons.append(f"近5年偏高({percentile:.1f}%)")
+
+    # Adjust bare 5Y price percentile for deeply crashed cyclicals or steady low-vol uptrends
+    dd_52w_val = snap.get("drawdown_52w")
+    ma250_dev_val = snap.get("ma250_dev")
+    ann_vol_val = snap.get("ann_vol_1y")
+    rsi_val = snap.get("rsi14")
+    if long_score < 0 and dd_52w_val is not None and dd_52w_val <= -30.0 and (ma250_dev_val is None or ma250_dev_val <= -15.0):
+        long_score = 0.0
+        long_zone = "mid"
+        reasons = [r for r in reasons if "近5年" not in r]
+    elif (
+        long_score < 0
+        and ann_vol_val is not None
+        and ann_vol_val <= 15.0
+        and (ma250_dev_val is None or ma250_dev_val < 12.0)
+        and (rsi_val is None or rsi_val < 65.0)
+    ):
+        long_score = round(long_score * 0.4, 1)
+        long_zone = "mid"
 
     # 2. Short-term mean-reversion (-18 .. +18)
     short_score = 0.0
@@ -530,28 +620,66 @@ def advise_holding_action(
             "push_rule": None,
         }
 
-    # 1. Hard stop-loss
+    profile = classify_holding_profile(holding, snap)
+    is_defensive = profile["style"] == "defensive_dividend"
+    ma250_dev = snap.get("ma250_dev")
+    peak_gain_pct = ((peak_price / avg_cost - 1.0) * 100.0) if (peak_price > 0 and avg_cost > 0) else 0.0
+    arm_pct = float(profile["suggested_risk_params"]["trailing_arm_pct"])
+
+    # 1. Hard stop-loss (distinguish ordinary stop-loss vs deeply trapped holdings)
     if holding.get("stop_loss_pct") is not None:
         sl = abs(float(holding["stop_loss_pct"]))
         if pnl_pct <= -sl:
+            if pnl_pct <= -20.0:
+                return {
+                    "action": "review",
+                    "label": "⚠️ 深度浮亏，建议制定回本/减仓计划",
+                    "tone": "warn",
+                    "reason": (
+                        f"当前浮亏 {pnl_pct:.2f}%（远超常规止损线 -{sl:.1f}%），机械一键清仓意义有限；"
+                        "建议结合「回本策略」或「AI 研判」分批降本、反弹减仓并重设风控底线"
+                    ),
+                    "push_rule": "stop_loss",
+                    "risk_profile": profile,
+                }
             return {
                 "action": "sell",
                 "label": "🛑 触及止损，建议减仓/止损",
                 "tone": "warn",
                 "reason": f"当前浮亏 {pnl_pct:.2f}%，已跌破设定止损线 -{sl:.1f}%",
                 "push_rule": "stop_loss",
+                "risk_profile": profile,
             }
 
-    # 2. Trailing stop from peak
-    if holding.get("trailing_stop_pct") is not None and peak_price > avg_cost and dd_peak is not None:
+    # 2. Trailing stop from peak: MUST be currently profitable AND peak gain reached arming threshold
+    if (
+        holding.get("trailing_stop_pct") is not None
+        and pnl_pct > 0
+        and peak_price > avg_cost
+        and dd_peak is not None
+    ):
         ts = abs(float(holding["trailing_stop_pct"]))
-        if dd_peak >= ts:
+        effective_arm = max(ts, arm_pct)
+        if peak_gain_pct >= effective_arm and dd_peak >= ts:
+            if fund_all_locked:
+                return {
+                    "action": "hold",
+                    "label": f"⏳ 触及移动止盈（等满7天，还差{next_unlock_days}天）",
+                    "tone": "warn",
+                    "reason": f"自高点 {peak_price} 回撤 {dd_peak:.2f}%，但全部份额未满7天（赎回收1.5%惩罚费），建议满7天后再评估",
+                    "push_rule": None,
+                    "risk_profile": profile,
+                }
             return {
                 "action": "sell",
                 "label": "📉 触发移动止盈，建议锁定利润",
                 "tone": "warn",
-                "reason": f"自买入后高点 {peak_price} 回撤 {dd_peak:.2f}%（阈值 {ts:.1f}%），当前浮盈 {pnl_pct:+.2f}%",
+                "reason": (
+                    f"曾浮盈 +{peak_gain_pct:.1f}%（高点 {peak_price}），现回撤 {dd_peak:.2f}%（阈值 {ts:.1f}%），"
+                    f"当前浮盈 +{pnl_pct:.2f}%，建议锁定利润"
+                ),
                 "push_rule": "trailing_stop",
+                "risk_profile": profile,
             }
 
     # 3. Hard take-profit target (lot-aware for multi-buy mutual funds!)
@@ -565,6 +693,7 @@ def advise_holding_action(
                     "tone": "good",
                     "reason": f"当前浮盈 +{pnl_pct:.2f}%，但全部份额均未满7天（赎回收1.5%惩罚费），建议等解锁后再卖",
                     "push_rule": None,
+                    "risk_profile": profile,
                 }
             if fund_partial_locked:
                 return {
@@ -573,6 +702,7 @@ def advise_holding_action(
                     "tone": "good",
                     "reason": f"当前浮盈 +{pnl_pct:.2f}%（目标 +{tp:.1f}%）；按FIFO可先免惩罚费赎回 {free_sh:.2f} 份，其余 {locked_sh:.2f} 份于 {next_unlock_d} 解锁",
                     "push_rule": "take_profit",
+                    "risk_profile": profile,
                 }
             return {
                 "action": "sell",
@@ -580,6 +710,7 @@ def advise_holding_action(
                 "tone": "good",
                 "reason": f"当前浮盈 +{pnl_pct:.2f}%，已达设定目标 +{tp:.1f}%",
                 "push_rule": "take_profit",
+                "risk_profile": profile,
             }
 
     # 4. Fund all-locked < 7 days soft notice
@@ -592,10 +723,19 @@ def advise_holding_action(
             "tone": "neutral",
             "reason": f"当前浮盈 {pnl_pct:+.2f}%；场外公募持有不足7自然日赎回收1.5%惩罚费{unlock_note}，暂建议持有",
             "push_rule": None,
+            "risk_profile": profile,
         }
 
-    # 5. Market-driven high-zone profit-taking hint
-    high_pct = percentile is not None and percentile >= 80
+    # 5. Market-driven high-zone profit-taking hint (avoid false alarms on slow-bull defensive/dividend assets)
+    if is_defensive:
+        high_pct = (
+            percentile is not None
+            and percentile >= 90
+            and ma250_dev is not None
+            and float(ma250_dev) >= 20.0
+        )
+    else:
+        high_pct = percentile is not None and percentile >= 80
     high_rsi = rsi is not None and rsi >= 72
     if pnl_pct >= 8.0 and (high_pct or high_rsi):
         ev = []
@@ -610,6 +750,7 @@ def advise_holding_action(
             "tone": "warn",
             "reason": f"已有浮盈 +{pnl_pct:.2f}% 且处于{'、'.join(ev)}，可考虑逢高兑现部分利润{lot_note}",
             "push_rule": "advice_high_sell",
+            "risk_profile": profile,
         }
 
     # 6. Market-driven low-zone add-on hint
@@ -627,6 +768,7 @@ def advise_holding_action(
             "tone": "good",
             "reason": f"当前浮亏 {pnl_pct:.2f}% 但处于{'、'.join(ev)}，可按计划分批补仓摊薄成本",
             "push_rule": "advice_low_add",
+            "risk_profile": profile,
         }
 
     if pnl_pct >= 5.0:
@@ -636,13 +778,15 @@ def advise_holding_action(
             "tone": "good",
             "reason": f"当前浮盈 +{pnl_pct:.2f}%，未触及止盈或高位超买信号",
             "push_rule": None,
+            "risk_profile": profile,
         }
     return {
         "action": "hold",
         "label": "⏸️ 继续持有观望",
         "tone": "neutral",
-        "reason": f"当前浮盈亏 {pnl_pct:+.2f}%，暂未触及止盈/止损或极端估值区间",
+        "reason": f"当前浮盈亏 {pnl_pct:+.2f}%（{profile['style_label']}），暂未触及止盈/止损或极端区间",
         "push_rule": None,
+        "risk_profile": profile,
     }
 
 
@@ -1151,8 +1295,31 @@ def diagnose_losing_holding(
         elif lock_info["has_lots"] and lock_info["free_shares"] > 0:
             reasons.append(f"全部 {lock_info['free_shares']:g} 份已满7天（免惩罚费）")
 
-    is_high = (percentile is not None and percentile >= 65) or (rsi is not None and rsi >= 60)
-    is_low = (percentile is not None and percentile <= 30) or (rsi is not None and rsi <= 35)
+    profile = classify_holding_profile(holding, snap)
+    is_defensive = profile["style"] == "defensive_dividend"
+    dd_52w = snap.get("drawdown_52w")
+    ma250_dev = snap.get("ma250_dev")
+    deep_from_52w = (
+        (dd_52w is not None and float(dd_52w) <= -25.0)
+        or (ma250_dev is not None and float(ma250_dev) <= -15.0)
+    )
+
+    if deep_from_52w:
+        is_high = False
+    elif is_defensive:
+        is_high = (ma250_dev is not None and float(ma250_dev) >= 20.0) or (rsi is not None and rsi >= 68)
+    else:
+        is_high = (percentile is not None and percentile >= 65) or (rsi is not None and rsi >= 60)
+    is_low = (
+        (percentile is not None and percentile <= 30)
+        or (rsi is not None and rsi <= 35)
+        or (
+            dd_52w is not None
+            and float(dd_52w) <= -30.0
+            and rsi is not None
+            and rsi <= 40
+        )
+    )
 
     if is_high:
         verdict = "avoid_add"
@@ -1313,6 +1480,7 @@ def diagnose_losing_holding(
         "presets": presets,
         "best_plan": best_plan,
         "recovery_plans": ordered_plans,
+        "risk_profile": profile,
     }
 
 

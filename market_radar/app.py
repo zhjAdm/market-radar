@@ -101,7 +101,10 @@ def create_app(
         store = Store(config.data_dir / "radar.db")
         store.ensure_admin()
         owned_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(15, read=20))
+        client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=30.0),
+            limits=httpx.Limits(max_connections=120, max_keepalive_connections=30, keepalive_expiry=30.0),
+        )
         em_proxy_client = configure_cn_provider(
             source=config.cn_data_source,
             proxy_url=config.cn_http_proxy,
@@ -334,6 +337,7 @@ def create_app(
     def _enrich_holdings(holdings: list[dict]) -> list[dict]:
         now_dt = datetime.now(app.state.engine.tz)
         ai_maps: dict[int, dict] = {}
+        diag_maps: dict[int, dict] = {}
         brain_store: BrainStore | None = getattr(app.state, "brain_store", None)
         for h in holdings:
             try:
@@ -361,9 +365,13 @@ def create_app(
                 uid = int(h.get("user_id") or 1)
                 if uid not in ai_maps:
                     ai_maps[uid] = brain_store.get_latest_actions_map(uid)
+                if uid not in diag_maps:
+                    diag_maps[uid] = brain_store.get_holding_diagnoses_map(uid)
                 h["ai_decision"] = ai_maps[uid].get((str(h["symbol"]).upper(), str(h["market"]).lower()))
+                h["ai_holding_diagnosis"] = diag_maps[uid].get(int(h["id"]))
             else:
                 h["ai_decision"] = None
+                h["ai_holding_diagnosis"] = None
             bars_sp = app.state.store.load_bars(h["symbol"], h["market"], limit=24)
             pts = [round(float(b.close), 4) for b in bars_sp if b.close and b.close > 0]
             if h.get("last_price") and float(h["last_price"]) > 0:
@@ -429,6 +437,8 @@ def create_app(
         engine: RadarEngine = app.state.engine
         settings = store.get_settings(config.default_bark_url, user_id=uid)
         holdings = _enrich_holdings(store.list_holdings(user_id=uid))
+        brain_store: BrainStore | None = getattr(app.state, "brain_store", None)
+        portfolio_ai = brain_store.get_portfolio_diagnosis(uid, scope="all") if brain_store is not None else None
         return {
             "version": __version__,
             "auth_required": store.auth_required(config.admin_password),
@@ -443,6 +453,7 @@ def create_app(
             "items": _enrich_items(store.list_items(user_id=uid)),
             "holdings": holdings,
             "holdings_summary": _holdings_summary(holdings),
+            "portfolio_ai_diagnosis": portfolio_ai,
             "rules": _rules_public(store.list_rules(user_id=uid)),
             "history": store.list_history(80, user_id=uid),
         }

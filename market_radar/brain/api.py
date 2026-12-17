@@ -7,7 +7,11 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .committee import review_holding_recovery_plan
+from .committee import (
+    diagnose_holding_with_ai,
+    diagnose_portfolio_with_ai,
+    review_holding_recovery_plan,
+)
 from .llm import LLM_PRESETS, LLMClient, LLMConfig
 from .scheduler import BrainScheduler
 from .store import BrainStore
@@ -212,5 +216,155 @@ def build_brain_router(require_auth: Callable[[Request], dict]) -> APIRouter:
             raise HTTPException(400, str(exc)) from None
         except Exception as exc:
             raise HTTPException(500, f"AI 复核回本策略失败：{exc}") from None
+
+    @router.post("/holdings/{holding_id}/diagnose")
+    async def diagnose_single_holding(request: Request, holding_id: int):
+        user = require_auth(request)
+        uid = int(user["id"])
+        brain_store, scheduler = _deps(request)
+        cfg = request.app.state.config
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw:
+                body = await request.json()
+        except Exception:
+            pass
+        refresh_quote = bool(body.get("refresh_quote", False))
+        brain_cfg = brain_store.get_config(
+            uid,
+            env_base_url=cfg.llm_base_url,
+            env_api_key=cfg.llm_api_key,
+            env_model=cfg.llm_model,
+        )
+        llm_cfg = brain_store.to_llm_config(brain_cfg)
+        if not llm_cfg.is_configured:
+            raise HTTPException(400, "尚未配置大模型，请先在「AI 决策大脑」中填写 API Key 并保存")
+        client = scheduler.llm_client_factory(llm_cfg)
+        try:
+            diag = await diagnose_holding_with_ai(
+                llm_client=client,
+                radar_store=request.app.state.store,
+                radar_engine=request.app.state.engine,
+                user_id=uid,
+                holding_id=holding_id,
+                brain_cfg=brain_cfg,
+                brain_store=brain_store,
+                refresh_quote=refresh_quote,
+            )
+            return {"ok": True, "diagnosis": diag}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(500, f"AI 持仓研判失败：{exc}") from None
+
+    @router.post("/holdings/diagnose-all")
+    async def diagnose_all_holdings(request: Request):
+        user = require_auth(request)
+        uid = int(user["id"])
+        brain_store, scheduler = _deps(request)
+        cfg = request.app.state.config
+        body: dict[str, Any] = {}
+        try:
+            raw = await request.body()
+            if raw:
+                body = await request.json()
+        except Exception:
+            pass
+        refresh_quote = bool(body.get("refresh_quote", False))
+        brain_cfg = brain_store.get_config(
+            uid,
+            env_base_url=cfg.llm_base_url,
+            env_api_key=cfg.llm_api_key,
+            env_model=cfg.llm_model,
+        )
+        llm_cfg = brain_store.to_llm_config(brain_cfg)
+        if not llm_cfg.is_configured:
+            raise HTTPException(400, "尚未配置大模型，请先在「AI 决策大脑」中填写 API Key 并保存")
+
+        active = [
+            h for h in request.app.state.store.list_holdings(user_id=uid)
+            if float(h.get("shares") or 0) > 0 and h.get("enabled", 1)
+        ]
+        if not active:
+            raise HTTPException(400, "当前没有可研判的有效持仓")
+
+        client = scheduler.llm_client_factory(llm_cfg)
+        sem = asyncio.Semaphore(3)
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+
+        async def _run_one(h: dict[str, Any]) -> None:
+            async with sem:
+                try:
+                    d = await diagnose_holding_with_ai(
+                        llm_client=client,
+                        radar_store=request.app.state.store,
+                        radar_engine=request.app.state.engine,
+                        user_id=uid,
+                        holding_id=int(h["id"]),
+                        brain_cfg=brain_cfg,
+                        brain_store=brain_store,
+                        refresh_quote=refresh_quote,
+                    )
+                    results.append(d)
+                except Exception as exc:
+                    errors.append({"holding_id": int(h["id"]), "symbol": h.get("symbol"), "error": str(exc)})
+
+        await asyncio.gather(*(_run_one(h) for h in active[:12]))
+
+        portfolio_diag = None
+        portfolio_error = None
+        try:
+            portfolio_diag = await diagnose_portfolio_with_ai(
+                llm_client=client,
+                radar_store=request.app.state.store,
+                radar_engine=request.app.state.engine,
+                user_id=uid,
+                brain_cfg=brain_cfg,
+                brain_store=brain_store,
+            )
+        except Exception as exc:
+            portfolio_error = str(exc)
+
+        return {
+            "ok": True,
+            "count": len(results),
+            "diagnoses": results,
+            "errors": errors,
+            "portfolio_diagnosis": portfolio_diag,
+            "portfolio_error": portfolio_error,
+        }
+
+    @router.post("/holdings/diagnose-portfolio")
+    async def diagnose_portfolio_holdings(request: Request):
+        user = require_auth(request)
+        uid = int(user["id"])
+        brain_store, scheduler = _deps(request)
+        cfg = request.app.state.config
+        brain_cfg = brain_store.get_config(
+            uid,
+            env_base_url=cfg.llm_base_url,
+            env_api_key=cfg.llm_api_key,
+            env_model=cfg.llm_model,
+        )
+        llm_cfg = brain_store.to_llm_config(brain_cfg)
+        if not llm_cfg.is_configured:
+            raise HTTPException(400, "尚未配置大模型，请先在「AI 决策大脑」中填写 API Key 并保存")
+        client = scheduler.llm_client_factory(llm_cfg)
+        try:
+            diag = await diagnose_portfolio_with_ai(
+                llm_client=client,
+                radar_store=request.app.state.store,
+                radar_engine=request.app.state.engine,
+                user_id=uid,
+                brain_cfg=brain_cfg,
+                brain_store=brain_store,
+            )
+            return {"ok": True, "portfolio_diagnosis": diag}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except Exception as exc:
+            raise HTTPException(500, f"AI 整体持仓研判失败：{exc}") from None
 
     return router

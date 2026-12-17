@@ -164,6 +164,24 @@ class BrainStore:
                 ON brain_signals (user_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_brain_signals_symbol
                 ON brain_signals (user_id, symbol, market, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS holding_ai_diagnoses (
+                holding_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL DEFAULT 1,
+                symbol TEXT NOT NULL,
+                market TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, holding_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS portfolio_ai_diagnoses (
+                user_id INTEGER NOT NULL DEFAULT 1,
+                scope TEXT NOT NULL DEFAULT 'all',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, scope)
+            );
             """
         )
         self._migrate_columns()
@@ -754,3 +772,104 @@ class BrainStore:
             "avg_buy_return_pct": avg_buy_ret,
             "avg_sell_avoided_pct": avg_sell_avoided,
         }
+
+    def save_holding_diagnosis(
+        self,
+        user_id: int,
+        holding_id: int,
+        symbol: str,
+        market: str,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        now = time.time()
+        stored = {**data, "holding_id": int(holding_id), "updated_at": now}
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO holding_ai_diagnoses (holding_id, user_id, symbol, market, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, holding_id) DO UPDATE SET
+                    symbol = excluded.symbol,
+                    market = excluded.market,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    int(holding_id),
+                    int(user_id),
+                    str(symbol).upper(),
+                    str(market).lower(),
+                    json.dumps(stored, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return stored
+
+    def get_holding_diagnoses_map(self, user_id: int = 1) -> dict[int, dict[str, Any]]:
+        rows = self.db.execute(
+            """
+            SELECT holding_id, payload_json, updated_at
+            FROM holding_ai_diagnoses
+            WHERE user_id = ?
+            """,
+            (int(user_id),),
+        ).fetchall()
+        out: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                payload.setdefault("updated_at", float(r["updated_at"]))
+                out[int(r["holding_id"])] = payload
+        return out
+
+    def get_holding_diagnosis(self, user_id: int, holding_id: int) -> dict[str, Any] | None:
+        return self.get_holding_diagnoses_map(user_id).get(int(holding_id))
+
+    def save_portfolio_diagnosis(
+        self,
+        user_id: int,
+        data: dict[str, Any],
+        scope: str = "all",
+    ) -> dict[str, Any]:
+        now = time.time()
+        stored = {**data, "scope": scope, "updated_at": now}
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO portfolio_ai_diagnoses (user_id, scope, payload_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, scope) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    int(user_id),
+                    str(scope),
+                    json.dumps(stored, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return stored
+
+    def get_portfolio_diagnosis(self, user_id: int = 1, scope: str = "all") -> dict[str, Any] | None:
+        row = self.db.execute(
+            """
+            SELECT payload_json, updated_at
+            FROM portfolio_ai_diagnoses
+            WHERE user_id = ? AND scope = ?
+            """,
+            (int(user_id), str(scope)),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except ValueError:
+            return None
+        if isinstance(payload, dict):
+            payload.setdefault("updated_at", float(row["updated_at"]))
+            return payload
+        return None

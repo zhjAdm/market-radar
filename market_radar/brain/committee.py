@@ -14,7 +14,14 @@ from ..experience import ai_lessons, recall
 from ..tracking import reviews
 from ..history import merge_live_bar
 from ..providers import MARKETS, Quote, compute_percentile
-from ..recommend import diagnose_losing_holding, enrich_intraday_snapshot, evaluate_intraday_t, score_item
+from ..recommend import (
+    advise_holding_action,
+    classify_holding_profile,
+    diagnose_losing_holding,
+    enrich_intraday_snapshot,
+    evaluate_intraday_t,
+    score_item,
+)
 from .llm import LLMClient, LLMResult
 from .store import ACTIONABLE_ACTIONS, BUY_ACTIONS, SELL_ACTIONS, T_TRADE_ACTIONS, BrainStore, action_direction
 
@@ -1149,3 +1156,521 @@ async def review_holding_recovery_plan(
         "total_tokens": res.total_tokens,
         "latency_ms": res.latency_ms,
     }
+
+
+HOLDING_DIAGNOSIS_SYSTEM_PROMPT = """你是一家专业全市场投资机构的【资深持仓诊断顾问】。
+你需要对用户的一只真实持仓（无论盈利、微亏还是深套）给出客观、克制、可执行的综合研判，并审查规则引擎的提示是否合理。
+必须严格遵守以下专业原则：
+1. 【按资产属性差异化判断】：
+   - 红利/低波/国有大行/债基等慢牛稳健资产（style="defensive_dividend"）：长期走势向上导致近5年价格分位常年偏高是正常现象，绝不可仅因价格分位 > 80% 就判定为泡沫或建议清仓；应结合年线偏离度、RSI、波动率与配置定位判断。
+   - 高波动周期股/弹性成长股（style="high_vol"）：若已从52周高点大幅回撤（如 -30% 以上），不可再按5年历史分位机械判定为“偏高位”；若已深度浮亏且单票仓位超标，严禁盲目重仓补仓，优先给出反弹分批减仓/做T降本/重设底线方案。
+   - 场外公募基金（market="fund"）：严禁建议日内做T！必须严格遵守7天1.5%惩罚性赎回费红线（若 fund_lots.all_locked 为真则禁止建议普通卖出/减仓）。
+2. 【尊重风控与仓位集中度】：单标的市值占比超过 max_single_weight_pct 时，禁止建议加仓（add），应提醒控制集中度。
+3. 【禁止编造数据】：仅基于输入中的价格、指标、波动率、持仓与规则上下文做出判断。
+
+请仅输出合法的 JSON 对象，格式如下：
+{
+  "action": "hold|add|reduce|sell|take_profit|stop_loss|t_trade",
+  "action_label": "简短中文操作标签，如 持有观望 / 逢低小步加仓 / 反弹分批减仓 / 底仓做T降本 / 分批止盈",
+  "stance": "bullish|neutral|cautious|bearish",
+  "confidence": 0.0到1.0的小数,
+  "rule_assessment": "agree|adjust|override",
+  "summary": "2句话内给出核心判断与原因（直击重点）",
+  "reasons": ["核心依据1（含具体数据）", "核心依据2", "核心依据3"],
+  "action_plan": ["可执行步骤1（含具体价格或比例参考）", "可执行步骤2"],
+  "risk_warning": "1句话核心风险提示（含仓位集中度/7天锁定期/波动率等）",
+  "suggested_take_profit_pct": 建议止盈百分比数字或null,
+  "suggested_stop_loss_pct": 建议止损百分比数字或null
+}"""
+
+
+async def diagnose_holding_with_ai(
+    *,
+    llm_client: LLMClient,
+    radar_store,
+    radar_engine,
+    user_id: int,
+    holding_id: int,
+    brain_cfg: dict[str, Any],
+    brain_store: BrainStore | None = None,
+    refresh_quote: bool = False,
+) -> dict[str, Any]:
+    """Run an on-demand LLM diagnosis for any single holding (profitable, flat, or losing)."""
+    holding = radar_store.get_holding(holding_id, user_id=user_id)
+    if not holding:
+        raise ValueError("持仓记录不存在")
+
+    sym = str(holding["symbol"])
+    mkt = str(holding["market"])
+    shares = float(holding.get("shares") or 0.0)
+    avg_cost = float(holding.get("avg_cost") or 0.0)
+    if shares <= 0 or avg_cost <= 0:
+        raise ValueError("该持仓份额或成本无效，无法进行 AI 诊断")
+
+    now_dt = _now_local(radar_engine.config.timezone_offset_hours)
+    quote: Quote | None = None
+    if refresh_quote:
+        try:
+            quote = await radar_engine.fetcher(radar_engine.client, sym, mkt)
+        except Exception:
+            quote = None
+
+    cur_px = float(quote.price) if (quote and quote.price and quote.price > 0) else float(holding.get("last_price") or 0.0)
+    if cur_px <= 0:
+        raise ValueError("尚未获取到该持仓最新价，请先刷新持仓行情")
+    chg_pct = float(quote.change_pct) if quote else holding.get("last_change_pct")
+
+    bars = []
+    try:
+        bars = await radar_engine.history.get_bars(sym, mkt, force=False)
+        if quote:
+            bars = merge_live_bar(bars, quote)
+    except Exception:
+        bars = []
+
+    if bars:
+        snap = indicators.snapshot(bars, close_only=(mkt == "fund"))
+    else:
+        try:
+            snap = json.loads(holding.get("last_indicators") or "{}")
+        except ValueError:
+            snap = {}
+    if quote:
+        snap = enrich_intraday_snapshot(snap, quote)
+    pct = compute_percentile(cur_px, [b.close for b in bars]) if bars else holding.get("last_percentile")
+
+    cost_amt = round(avg_cost * shares, 2)
+    mv = round(cur_px * shares, 2)
+    pnl_pct = round((cur_px - avg_cost) / avg_cost * 100.0, 2)
+    peak_px = max(float(holding.get("peak_price") or 0.0), cur_px)
+    dd_peak = round((peak_px - cur_px) / peak_px * 100.0, 2) if peak_px > 0 else 0.0
+
+    all_holdings = radar_store.list_holdings(user_id=user_id)
+    total_mv = 0.0
+    for h in all_holdings:
+        sh = float(h.get("shares") or 0.0)
+        if sh <= 0:
+            continue
+        px = cur_px if int(h["id"]) == int(holding_id) else float(h.get("last_price") or h.get("avg_cost") or 0.0)
+        total_mv += px * sh
+    weight_pct = round(mv / total_mv * 100.0, 1) if total_mv > 0 else 100.0
+    max_single_wt = float(brain_cfg.get("max_single_weight_pct", 30.0))
+
+    eval_holding = {
+        **holding,
+        "last_price": cur_px,
+        "cost_amount": cost_amt,
+        "market_value": mv,
+        "pnl_pct": pnl_pct,
+        "peak_price": peak_px,
+        "drawdown_from_peak_pct": dd_peak,
+    }
+    profile = classify_holding_profile(eval_holding, snap)
+    rule_advice = advise_holding_action(eval_holding, pct, snap)
+    loss_diag = diagnose_losing_holding(eval_holding, pct, snap) if pnl_pct < 0 else None
+    t_info = (
+        evaluate_intraday_t(
+            market=mkt,
+            last_price=cur_px,
+            change_pct=chg_pct,
+            snap=snap,
+            has_position=True,
+            shares=shares,
+            now_dt=now_dt,
+            open_t_trades=holding.get("open_t_trades"),
+            recent_t_trades=holding.get("recent_t_trades"),
+            t_summary=holding.get("t_summary"),
+            recent_txns=holding.get("recent_txns"),
+        )
+        if mkt != "fund"
+        else None
+    )
+
+    fl = holding.get("fund_lots") if mkt == "fund" else None
+    fund_lock = (
+        {
+            "free_shares": fl.get("free_shares", 0),
+            "locked_shares": fl.get("locked_shares", 0),
+            "all_locked": bool(fl.get("locked_shares", 0) > 0 and not fl.get("any_free")),
+            "next_unlock_date": fl.get("next_unlock_date"),
+        }
+        if isinstance(fl, dict)
+        else None
+    )
+
+    payload = {
+        "as_of": now_dt.strftime("%Y-%m-%d %H:%M"),
+        "holding": {
+            "symbol": sym,
+            "market": mkt,
+            "market_label": MARKETS.get(mkt, mkt),
+            "name": holding.get("name") or sym,
+            "shares": shares,
+            "avg_cost": avg_cost,
+            "last_price": cur_px,
+            "change_pct": chg_pct,
+            "market_value": mv,
+            "pnl_pct": pnl_pct,
+            "peak_price": peak_px,
+            "drawdown_from_peak_pct": dd_peak,
+            "weight_pct": weight_pct,
+            "max_single_weight_pct": max_single_wt,
+            "concentration_warning": weight_pct > max_single_wt,
+            "holding_days": holding.get("holding_days"),
+            "fund_lots": fund_lock,
+            "take_profit_pct": holding.get("take_profit_pct"),
+            "stop_loss_pct": holding.get("stop_loss_pct"),
+            "trailing_stop_pct": holding.get("trailing_stop_pct"),
+            "percentile_5y": pct,
+        },
+        "asset_profile": profile,
+        "indicators": {
+            k: snap.get(k)
+            for k in (
+                "date", "trend", "ma20", "ma60", "ma120", "ma250_dev", "rsi14",
+                "macd_state", "boll_pct_b", "kdj_j", "adx14", "atr_pct",
+                "drawdown_52w", "ret_20d", "ret_60d", "ret_250d",
+                "ann_vol_1y", "max_dd_1y", "sharpe_1y", "vol_ratio",
+            )
+            if snap.get(k) is not None
+        },
+        "rule_advice": {
+            "action": rule_advice.get("action"),
+            "label": rule_advice.get("label"),
+            "reason": rule_advice.get("reason"),
+        },
+        "loss_diagnosis": {
+            "severity": loss_diag.get("severity"),
+            "breakeven_gain_pct": loss_diag.get("breakeven_gain_pct"),
+            "verdict_label": loss_diag.get("verdict_label"),
+            "best_plan": (loss_diag.get("best_plan") or {}).get("title"),
+        }
+        if loss_diag
+        else None,
+        "intraday_t": {
+            "suitability": t_info.get("suitability"),
+            "label": t_info.get("label"),
+            "buy_range": t_info.get("t_buy_range"),
+            "sell_range": t_info.get("t_sell_range"),
+            "buyback_target": t_info.get("t_buyback_target"),
+        }
+        if t_info
+        else None,
+        "user_style_preference": brain_cfg.get("custom_prompt", ""),
+    }
+
+    res = await llm_client.complete_json(
+        HOLDING_DIAGNOSIS_SYSTEM_PROMPT,
+        f"请对以下真实持仓给出专业综合研判与操作建议：\n{json.dumps(payload, ensure_ascii=False)}",
+    )
+    data = res.data or {}
+
+    valid_actions = {"hold", "add", "reduce", "sell", "take_profit", "stop_loss", "t_trade"}
+    action = str(data.get("action") or "hold").strip().lower()
+    if action not in valid_actions:
+        action = "hold"
+
+    # Hard guardrails on LLM output
+    guardrail_notes: list[str] = []
+    if mkt == "fund" and action == "t_trade":
+        action = "hold"
+        guardrail_notes.append("场外基金禁止日内做T，已修正为观望")
+    if mkt == "fund" and fund_lock and fund_lock.get("all_locked") and action in ("sell", "reduce", "take_profit"):
+        action = "hold"
+        guardrail_notes.append("基金份额未满7天（赎回收1.5%惩罚费），已拦截卖出建议")
+    if weight_pct > max_single_wt and action == "add":
+        action = "hold"
+        guardrail_notes.append(f"单标的占比 {weight_pct:.1f}% 超上限 {max_single_wt:.0f}%，已拦截加仓建议")
+
+    stance = str(data.get("stance") or "neutral").strip().lower()
+    if stance not in ("bullish", "neutral", "cautious", "bearish"):
+        stance = "neutral"
+
+    rule_assessment = str(data.get("rule_assessment") or "agree").strip().lower()
+    if rule_assessment not in ("agree", "adjust", "override"):
+        rule_assessment = "agree"
+
+    try:
+        conf = round(max(0.0, min(1.0, float(data.get("confidence", 0.7)))), 2)
+    except (TypeError, ValueError):
+        conf = 0.7
+
+    def _opt_float(val: Any) -> float | None:
+        if val in (None, ""):
+            return None
+        try:
+            v = float(val)
+            return round(v, 1) if v > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    reasons_raw = data.get("reasons") or []
+    reasons = [str(x).strip() for x in reasons_raw if str(x).strip()][:4] if isinstance(reasons_raw, list) else []
+    plan_raw = data.get("action_plan") or []
+    action_plan = [str(x).strip() for x in plan_raw if str(x).strip()][:4] if isinstance(plan_raw, list) else []
+
+    risk_warning = str(data.get("risk_warning") or "").strip()
+    if guardrail_notes:
+        g_txt = "；".join(guardrail_notes)
+        risk_warning = f"{g_txt}。{risk_warning}" if risk_warning else g_txt
+
+    result = {
+        "ok": True,
+        "holding_id": int(holding_id),
+        "symbol": sym,
+        "market": mkt,
+        "name": holding.get("name") or sym,
+        "as_of": now_dt.strftime("%Y-%m-%d %H:%M"),
+        "price_at_diagnosis": cur_px,
+        "pnl_pct": pnl_pct,
+        "weight_pct": weight_pct,
+        "style_label": profile["style_label"],
+        "action": action,
+        "action_label": str(data.get("action_label") or ACTION_LABELS.get(action, "持有观望")),
+        "stance": stance,
+        "confidence": conf,
+        "rule_assessment": rule_assessment,
+        "summary": str(data.get("summary") or "").strip(),
+        "reasons": reasons,
+        "action_plan": action_plan,
+        "risk_warning": risk_warning,
+        "suggested_take_profit_pct": _opt_float(data.get("suggested_take_profit_pct")),
+        "suggested_stop_loss_pct": _opt_float(data.get("suggested_stop_loss_pct")),
+        "guardrail_notes": guardrail_notes,
+        "model": res.model or llm_client.config.model,
+        "total_tokens": res.total_tokens,
+        "latency_ms": res.latency_ms,
+    }
+    if brain_store is not None:
+        result = brain_store.save_holding_diagnosis(user_id, holding_id, sym, mkt, result)
+    return result
+
+
+PORTFOLIO_DIAGNOSIS_SYSTEM_PROMPT = """你是一家专业全市场投资机构的【组合配置与风控总监】。
+你需要对用户的【整体持仓组合】进行宏观结构研判，并**严格区分「A股 / 场内股票与ETF」与「场外公募基金」两大板块**分别给出判断与操作建议。
+
+必须遵守以下核心原则：
+1. 【整体组合视角】：评估总盈亏、A股与场外基金的配置比例、风格均衡度（红利低波 vs 高波周期/成长）以及单标的仓位集中度（超过 max_single_weight_pct 必须重点警示并严禁建议继续重仓加仓）。
+2. 【A股 / 场内股票与ETF 专属框架 (a_share_view)】：
+   - 遵循 A股 T+1、100股整手、盘中波动与做T降本规则；
+   - 区分高股息/红利低波稳健股（慢牛价格分位高属正常，切勿仅凭价格分位喊卖）与高波动周期/弹性股（深套重仓股优先反弹分批减仓/底仓做T降本，切忌盲目补仓或情绪化一键割肉）。
+3. 【场外公募基金 专属框架 (fund_view)】：
+   - 遵循 T+1 未知价申赎与 **7 天 1.5% 惩罚性赎回费红线**；
+   - **严禁对场外基金建议日内做T或高频波段**！侧重中长期定投节奏（跌加涨减）、满7天份额的基金转换或宽波段止盈；若存在未满7天锁定份额，必须明确提示等待解锁。
+4. 【禁止编造数据】：仅基于输入中的真实持仓、市值、占比、盈亏与技术指标作答；若某一板块当前无持仓，如实说明并给出配置建议。
+
+请仅输出合法的 JSON 对象，格式如下：
+{
+  "overall_stance": "healthy|cautious|rebalance_needed|high_risk",
+  "overall_label": "简短中文整体结论标签，如 结构失衡·需控仓再平衡 / 配置均衡·稳健持有",
+  "confidence": 0.0到1.0的小数,
+  "overall_summary": "2-3句话总结整体组合健康度、盈亏主因、A股与场外基金比例及最大集中度风险",
+  "a_share_view": {
+    "stance": "bullish|neutral|cautious|bearish",
+    "label": "A股/场内板块一句话结论标签",
+    "summary": "2句话概括A股/场内股票与ETF板块的当前结构、风格分化与风险点",
+    "actions": ["A股板块可执行建议1（含具体标的与方向）", "A股板块可执行建议2"]
+  },
+  "fund_view": {
+    "stance": "bullish|neutral|cautious|bearish",
+    "label": "场外基金板块一句话结论标签",
+    "summary": "2句话概括场外公募基金板块的定位、7天免罚状态与定投/配置性价比",
+    "actions": ["场外基金可执行建议1（严守7天红线、禁止日内做T）", "场外基金可执行建议2"]
+  },
+  "rebalance_suggestions": ["跨板块/组合级调仓建议1", "跨板块/组合级调仓建议2"],
+  "risk_warning": "1-2句话总结组合当前最核心的系统性/集中度风险"
+}"""
+
+
+async def diagnose_portfolio_with_ai(
+    *,
+    llm_client: LLMClient,
+    radar_store,
+    radar_engine,
+    user_id: int,
+    brain_cfg: dict[str, Any],
+    brain_store: BrainStore | None = None,
+) -> dict[str, Any]:
+    """Run an LLM portfolio-level diagnosis explicitly separating A-share/exchange holdings and off-exchange funds."""
+    holdings = [
+        h for h in radar_store.list_holdings(user_id=user_id)
+        if float(h.get("shares") or 0) > 0 and h.get("enabled", 1)
+    ]
+    if not holdings:
+        raise ValueError("当前没有有效的持仓记录，无法进行整体研判")
+
+    now_dt = _now_local(radar_engine.config.timezone_offset_hours)
+    max_single_wt = float(brain_cfg.get("max_single_weight_pct", 30.0))
+
+    enriched_rows: list[dict[str, Any]] = []
+    total_cost = 0.0
+    total_mv = 0.0
+
+    for h in holdings:
+        shares = float(h.get("shares") or 0.0)
+        avg_cost = float(h.get("avg_cost") or 0.0)
+        cur_px = float(h.get("last_price") or avg_cost or 0.0)
+        cost_amt = round(avg_cost * shares, 2)
+        mv = round(cur_px * shares, 2)
+        pnl_amt = round(mv - cost_amt, 2)
+        pnl_pct = round((cur_px - avg_cost) / avg_cost * 100.0, 2) if avg_cost > 0 else 0.0
+        total_cost += cost_amt
+        total_mv += mv
+
+        try:
+            snap = json.loads(h.get("last_indicators") or "{}")
+        except ValueError:
+            snap = {}
+
+        eval_h = {
+            **h,
+            "last_price": cur_px,
+            "cost_amount": cost_amt,
+            "market_value": mv,
+            "pnl_pct": pnl_pct,
+        }
+        profile = classify_holding_profile(eval_h, snap)
+        adv = advise_holding_action(eval_h, h.get("last_percentile"), snap)
+        mkt = str(h.get("market") or "cn").lower()
+        is_fund = mkt == "fund"
+        fl = h.get("fund_lots") if is_fund else None
+        enriched_rows.append(
+            {
+                "id": int(h["id"]),
+                "symbol": str(h["symbol"]),
+                "market": mkt,
+                "bucket": "fund" if is_fund else "a_share",
+                "name": str(h.get("name") or h["symbol"]),
+                "shares": shares,
+                "avg_cost": avg_cost,
+                "last_price": cur_px,
+                "cost_amount": cost_amt,
+                "market_value": mv,
+                "pnl_amount": pnl_amt,
+                "pnl_pct": pnl_pct,
+                "style": profile["style"],
+                "style_label": profile["style_label"],
+                "ann_vol_1y": profile["ann_vol_1y"],
+                "percentile_5y": h.get("last_percentile"),
+                "drawdown_52w": snap.get("drawdown_52w"),
+                "ma250_dev": snap.get("ma250_dev"),
+                "rsi14": snap.get("rsi14"),
+                "trend": snap.get("trend"),
+                "rule_advice": adv.get("label"),
+                "fund_all_locked": bool(isinstance(fl, dict) and fl.get("locked_shares", 0) > 0 and not fl.get("any_free")),
+                "fund_free_shares": fl.get("free_shares") if isinstance(fl, dict) else None,
+            }
+        )
+
+    for row in enriched_rows:
+        row["weight_pct"] = round(row["market_value"] / total_mv * 100.0, 1) if total_mv > 0 else 0.0
+        row["concentration_warning"] = row["weight_pct"] > max_single_wt
+
+    a_rows = [r for r in enriched_rows if r["bucket"] == "a_share"]
+    f_rows = [r for r in enriched_rows if r["bucket"] == "fund"]
+
+    def _bucket_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        c = round(sum(r["cost_amount"] for r in rows), 2)
+        v = round(sum(r["market_value"] for r in rows), 2)
+        pnl = round(v - c, 2)
+        pnl_pct = round(pnl / c * 100.0, 2) if c > 0 else 0.0
+        wt = round(v / total_mv * 100.0, 1) if total_mv > 0 else 0.0
+        return {
+            "count": len(rows),
+            "cost": c,
+            "market_value": v,
+            "weight_pct": wt,
+            "pnl_amount": pnl,
+            "pnl_pct": pnl_pct,
+        }
+
+    overall_pnl = round(total_mv - total_cost, 2)
+    overall_pnl_pct = round(overall_pnl / total_cost * 100.0, 2) if total_cost > 0 else 0.0
+    max_holding = max(enriched_rows, key=lambda r: r["weight_pct"])
+
+    breakdown = {
+        "overall": {
+            "count": len(enriched_rows),
+            "cost": round(total_cost, 2),
+            "market_value": round(total_mv, 2),
+            "pnl_amount": overall_pnl,
+            "pnl_pct": overall_pnl_pct,
+            "top_holding": {
+                "symbol": max_holding["symbol"],
+                "name": max_holding["name"],
+                "weight_pct": max_holding["weight_pct"],
+            },
+            "concentration_warning": max_holding["weight_pct"] > max_single_wt,
+        },
+        "a_share": _bucket_stats(a_rows),
+        "fund": _bucket_stats(f_rows),
+    }
+
+    payload = {
+        "as_of": now_dt.strftime("%Y-%m-%d %H:%M"),
+        "max_single_weight_pct": max_single_wt,
+        "breakdown": breakdown,
+        "a_share_holdings": a_rows,
+        "fund_holdings": f_rows,
+        "user_style_preference": brain_cfg.get("custom_prompt", ""),
+    }
+
+    res = await llm_client.complete_json(
+        PORTFOLIO_DIAGNOSIS_SYSTEM_PROMPT,
+        f"请对以下用户整体持仓组合进行研判，并分别给出 A股/场内板块 与 场外公募基金板块 的判断与建议：\n{json.dumps(payload, ensure_ascii=False)}",
+    )
+    data = res.data or {}
+
+    def _clean_bucket_view(raw_view: Any, default_label: str) -> dict[str, Any]:
+        v = raw_view if isinstance(raw_view, dict) else {}
+        stance = str(v.get("stance") or "neutral").strip().lower()
+        if stance not in ("bullish", "neutral", "cautious", "bearish"):
+            stance = "neutral"
+        acts_raw = v.get("actions") or []
+        acts = [str(x).strip() for x in acts_raw if str(x).strip()][:4] if isinstance(acts_raw, list) else []
+        return {
+            "stance": stance,
+            "label": str(v.get("label") or default_label).strip(),
+            "summary": str(v.get("summary") or "").strip(),
+            "actions": acts,
+        }
+
+    overall_stance = str(data.get("overall_stance") or "cautious").strip().lower()
+    if overall_stance not in ("healthy", "cautious", "rebalance_needed", "high_risk"):
+        overall_stance = "cautious"
+
+    try:
+        conf = round(max(0.0, min(1.0, float(data.get("confidence", 0.72)))), 2)
+    except (TypeError, ValueError):
+        conf = 0.72
+
+    reb_raw = data.get("rebalance_suggestions") or []
+    rebalance_suggestions = [str(x).strip() for x in reb_raw if str(x).strip()][:4] if isinstance(reb_raw, list) else []
+
+    a_view = _clean_bucket_view(data.get("a_share_view"), "A股/场内板块观望")
+    f_view = _clean_bucket_view(data.get("fund_view"), "场外基金板块稳健持有")
+
+    # Guardrail: ensure fund_view never recommends intraday T
+    f_view["actions"] = [
+        a for a in f_view["actions"] if "日内做T" not in a and "日内做t" not in a
+    ] or f_view["actions"]
+
+    result = {
+        "ok": True,
+        "as_of": now_dt.strftime("%Y-%m-%d %H:%M"),
+        "overall_stance": overall_stance,
+        "overall_label": str(data.get("overall_label") or "组合综合研判").strip(),
+        "confidence": conf,
+        "overall_summary": str(data.get("overall_summary") or "").strip(),
+        "a_share_view": a_view,
+        "fund_view": f_view,
+        "rebalance_suggestions": rebalance_suggestions,
+        "risk_warning": str(data.get("risk_warning") or "").strip(),
+        "breakdown": breakdown,
+        "model": res.model or llm_client.config.model,
+        "total_tokens": res.total_tokens,
+        "latency_ms": res.latency_ms,
+    }
+    if brain_store is not None:
+        result = brain_store.save_portfolio_diagnosis(user_id, result, scope="all")
+    return result

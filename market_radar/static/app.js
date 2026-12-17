@@ -1,6 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-let state = { items: [], holdings: [], holdings_summary: {}, settings: {}, history: [], markets: {}, presets: [], current_user: null, users: [] };
+let state = { items: [], holdings: [], holdings_summary: {}, portfolio_ai_diagnosis: null, settings: {}, history: [], markets: {}, presets: [], current_user: null, users: [] };
 let discoverState = { scanned_at: 0, categories: {}, universe_size: 0, items: [] };
 let fundRotState = { scanned_at: 0, universe_size: 0, defensive_mode: false, advice: "", items: [] };
 let discoverCategory = "all";
@@ -2468,6 +2468,8 @@ function renderHoldings() {
     ),
   );
 
+  renderPortfolioAiBox($("holdings-portfolio-ai"), active);
+
   list.replaceChildren();
   if (!active.length) {
     const empty = document.createElement("div");
@@ -2672,6 +2674,11 @@ function _buildHoldingCard(h) {
 
     // Compact single-line risk rules summary (replaces noisy multi-row gray pills)
     const ruleParts = [];
+    const rpMeta = h.action_advice?.risk_profile;
+    if (rpMeta && rpMeta.style_label) {
+      const volTxt = rpMeta.ann_vol_1y != null ? ` · 年波${rpMeta.ann_vol_1y}%` : "";
+      ruleParts.push(`${rpMeta.style_label}${volTxt}`);
+    }
     if (h.take_profit_pct != null) ruleParts.push(`止盈 +${h.take_profit_pct}%`);
     if (h.stop_loss_pct != null) ruleParts.push(`止损 -${Math.abs(h.stop_loss_pct)}%`);
     if (h.trailing_stop_pct != null) ruleParts.push(`移动止盈 ${h.trailing_stop_pct}%`);
@@ -2690,6 +2697,46 @@ function _buildHoldingCard(h) {
       rl.className = "holding-rules-line";
       rl.textContent = ruleParts.join(" · ");
       card.appendChild(rl);
+    }
+
+    if (h.ai_holding_diagnosis) {
+      const d = h.ai_holding_diagnosis;
+      const dBox = document.createElement("div");
+      dBox.className = `ai-holding-tip${(d.guardrail_notes && d.guardrail_notes.length) ? " blocked" : ""}`;
+      const dHead = document.createElement("div");
+      dHead.className = "ai-holding-tip-head";
+      const dTitle = document.createElement("span");
+      dTitle.className = "ai-holding-tip-title";
+      const dConf = d.confidence != null ? ` · 置信${Math.round(Number(d.confidence) * 100)}%` : "";
+      const dTime = d.as_of ? ` · ${d.as_of}` : "";
+      dTitle.textContent = `🤖 AI持仓研判：${d.action_label || d.action}${dConf}${dTime}`;
+      const reBtn = document.createElement("button");
+      reBtn.type = "button";
+      reBtn.className = "ai-holding-tip-link";
+      reBtn.textContent = "重新研判";
+      reBtn.addEventListener("click", () => runSingleHoldingAiDiagnose(h, reBtn));
+      dHead.append(dTitle, reBtn);
+      dBox.appendChild(dHead);
+
+      if (d.summary) {
+        const sLine = document.createElement("div");
+        sLine.className = "ai-holding-tip-body";
+        sLine.textContent = d.summary;
+        dBox.appendChild(sLine);
+      }
+      if (d.action_plan && d.action_plan.length) {
+        const pLine = document.createElement("div");
+        pLine.className = "ai-holding-tip-body";
+        pLine.textContent = `执行建议：${d.action_plan.join("；")}`;
+        dBox.appendChild(pLine);
+      }
+      if (d.risk_warning) {
+        const wLine = document.createElement("div");
+        wLine.className = "item-sub";
+        wLine.textContent = `风险提示：${d.risk_warning}`;
+        dBox.appendChild(wLine);
+      }
+      card.appendChild(dBox);
     }
 
     if (h.ai_decision) {
@@ -2778,6 +2825,13 @@ function _buildHoldingCard(h) {
       tBtn.addEventListener("click", () => openHoldingTModal(h));
       foot.appendChild(tBtn);
     }
+
+    const aiDiagBtn = document.createElement("button");
+    aiDiagBtn.type = "button";
+    aiDiagBtn.className = "btn sm";
+    aiDiagBtn.textContent = "🧠 AI研判";
+    aiDiagBtn.addEventListener("click", () => runSingleHoldingAiDiagnose(h, aiDiagBtn));
+    foot.appendChild(aiDiagBtn);
 
     const editBtn = document.createElement("button");
     editBtn.type = "button";
@@ -2959,6 +3013,207 @@ $("ht-shares")?.addEventListener("input", () => _syncSharesToAmount("ht-price", 
 $("ht-price")?.addEventListener("input", () => {
   if ($("ht-shares").value) _syncSharesToAmount("ht-price", "ht-shares", "ht-amount");
   else if ($("ht-amount").value) _syncAmountToShares("ht-price", "ht-shares", "ht-amount", $("ht-id").dataset.market === "fund");
+});
+
+async function runPortfolioAiDiagnose(btn) {
+  const origText = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "整体研判中…";
+  }
+  try {
+    const res = await api("/api/brain/holdings/diagnose-portfolio", { method: "POST" });
+    const pd = res.portfolio_diagnosis || {};
+    toast(`AI 整体持仓研判完成：${pd.overall_label || "已更新"}`);
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+function renderPortfolioAiBox(container, activeHoldings) {
+  if (!container) return;
+  container.replaceChildren();
+  if (!activeHoldings || !activeHoldings.length) return;
+
+  const pd = state.portfolio_ai_diagnosis;
+  if (!pd) {
+    const promptBox = document.createElement("div");
+    promptBox.className = "ai-holding-tip";
+    const head = document.createElement("div");
+    head.className = "ai-holding-tip-head";
+    const title = document.createElement("span");
+    title.className = "ai-holding-tip-title";
+    title.textContent = "🧭 AI 整体持仓研判（区分 A股/场内 与 场外公募基金）";
+    const goBtn = document.createElement("button");
+    goBtn.type = "button";
+    goBtn.className = "ai-holding-tip-link";
+    goBtn.textContent = "立即生成";
+    goBtn.addEventListener("click", () => runPortfolioAiDiagnose(goBtn));
+    head.append(title, goBtn);
+    const sub = document.createElement("div");
+    sub.className = "ai-holding-tip-body";
+    sub.textContent = "点击「立即生成」或顶部「🧭 AI 整体研判」，由大模型从组合集中度、A股/场内策略与场外基金7天定投框架分别给出研判与调仓建议。";
+    promptBox.append(head, sub);
+    container.appendChild(promptBox);
+    return;
+  }
+
+  const box = document.createElement("div");
+  box.className = `ai-holding-tip${pd.overall_stance === "high_risk" ? " blocked" : ""}`;
+
+  const head = document.createElement("div");
+  head.className = "ai-holding-tip-head";
+  const title = document.createElement("span");
+  title.className = "ai-holding-tip-title";
+  const confTxt = pd.confidence != null ? ` · 置信${Math.round(Number(pd.confidence) * 100)}%` : "";
+  const timeTxt = pd.as_of ? ` · ${pd.as_of}` : "";
+  title.textContent = `🧭 AI 整体持仓研判：${pd.overall_label || "组合研判"}${confTxt}${timeTxt}`;
+  const reBtn = document.createElement("button");
+  reBtn.type = "button";
+  reBtn.className = "ai-holding-tip-link";
+  reBtn.textContent = "重新研判";
+  reBtn.addEventListener("click", () => runPortfolioAiDiagnose(reBtn));
+  head.append(title, reBtn);
+  box.appendChild(head);
+
+  const bd = pd.breakdown || {};
+  if (bd.a_share || bd.fund) {
+    const aStats = bd.a_share || {};
+    const fStats = bd.fund || {};
+    const bdLine = document.createElement("div");
+    bdLine.className = "holding-rules-line";
+    bdLine.style.marginTop = "4px";
+    const parts = [];
+    if (aStats.count != null) {
+      parts.push(`📈 A股/场内 ${aStats.count}只 · 占比 ${aStats.weight_pct ?? 0}% · 盈亏 ${fmtPct(aStats.pnl_pct ?? 0)}`);
+    }
+    if (fStats.count != null) {
+      parts.push(`🏦 场外基金 ${fStats.count}只 · 占比 ${fStats.weight_pct ?? 0}% · 盈亏 ${fmtPct(fStats.pnl_pct ?? 0)}`);
+    }
+    bdLine.textContent = parts.join("  |  ");
+    box.appendChild(bdLine);
+  }
+
+  if (pd.overall_summary) {
+    const sum = document.createElement("div");
+    sum.className = "ai-holding-tip-body";
+    sum.style.marginTop = "6px";
+    sum.textContent = pd.overall_summary;
+    box.appendChild(sum);
+  }
+
+  // Split panels for A-share/exchange vs Off-exchange mutual funds
+  const splitGrid = document.createElement("div");
+  splitGrid.style.display = "grid";
+  splitGrid.style.gridTemplateColumns = holdingsAssetFilter === "all" ? "repeat(auto-fit, minmax(260px, 1fr))" : "1fr";
+  splitGrid.style.gap = "10px";
+  splitGrid.style.marginTop = "8px";
+
+  const _buildBucketCard = (icon, heading, view) => {
+    const card = document.createElement("div");
+    card.style.padding = "8px 10px";
+    card.style.borderRadius = "8px";
+    card.style.background = "rgba(127, 127, 127, 0.08)";
+    const h = document.createElement("div");
+    h.className = "ai-holding-tip-title";
+    h.textContent = `${icon} ${heading}：${view?.label || "观望"}`;
+    card.appendChild(h);
+    if (view?.summary) {
+      const s = document.createElement("div");
+      s.className = "ai-holding-tip-body";
+      s.style.marginTop = "4px";
+      s.textContent = view.summary;
+      card.appendChild(s);
+    }
+    if (view?.actions && view.actions.length) {
+      const a = document.createElement("div");
+      a.className = "item-sub";
+      a.style.marginTop = "4px";
+      a.textContent = `建议：${view.actions.join("；")}`;
+      card.appendChild(a);
+    }
+    return card;
+  };
+
+  if (holdingsAssetFilter !== "fund" && pd.a_share_view) {
+    splitGrid.appendChild(_buildBucketCard("📈", "A股 / 场内股票与ETF", pd.a_share_view));
+  }
+  if (holdingsAssetFilter !== "stock" && pd.fund_view) {
+    splitGrid.appendChild(_buildBucketCard("🏦", "场外公募基金", pd.fund_view));
+  }
+  if (splitGrid.childElementCount > 0) {
+    box.appendChild(splitGrid);
+  }
+
+  if (pd.rebalance_suggestions && pd.rebalance_suggestions.length) {
+    const reb = document.createElement("div");
+    reb.className = "ai-holding-tip-body";
+    reb.style.marginTop = "8px";
+    reb.textContent = `⚖️ 组合调仓建议：${pd.rebalance_suggestions.join("；")}`;
+    box.appendChild(reb);
+  }
+  if (pd.risk_warning) {
+    const rw = document.createElement("div");
+    rw.className = "item-sub";
+    rw.style.marginTop = "4px";
+    rw.textContent = `风险提示：${pd.risk_warning}`;
+    box.appendChild(rw);
+  }
+  container.appendChild(box);
+}
+
+$("btn-ai-diagnose-portfolio")?.addEventListener("click", async () => {
+  await runPortfolioAiDiagnose($("btn-ai-diagnose-portfolio"));
+});
+
+async function runSingleHoldingAiDiagnose(h, btn) {
+  const origText = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "研判中…";
+  }
+  try {
+    const res = await api(`/api/brain/holdings/${h.id}/diagnose`, {
+      method: "POST",
+      body: JSON.stringify({ refresh_quote: false }),
+    });
+    const d = res.diagnosis || {};
+    toast(`${h.name || h.symbol} AI 研判完成：${d.action_label || d.action || "已更新"}`);
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+$("btn-ai-diagnose-holdings")?.addEventListener("click", async () => {
+  const btn = $("btn-ai-diagnose-holdings");
+  btn.disabled = true;
+  btn.textContent = "AI 研判中…";
+  try {
+    const res = await api("/api/brain/holdings/diagnose-all", {
+      method: "POST",
+      body: JSON.stringify({ refresh_quote: false }),
+    });
+    const errPart = res.errors && res.errors.length ? `，失败 ${res.errors.length} 只` : "";
+    toast(`AI 持仓研判完成：成功 ${res.count || 0} 只${errPart}`);
+    await loadState();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🧠 AI 研判全部";
+  }
 });
 
 $("btn-refresh-holdings")?.addEventListener("click", async () => {
@@ -3253,7 +3508,47 @@ function openHoldingCalcModal(h) {
 
       const aiBody = document.createElement("div");
       aiBody.className = "ai-holding-tip-body";
-      if (h.ai_decision) {
+      if (h.ai_holding_diagnosis) {
+      const d = h.ai_holding_diagnosis;
+      const dBox = document.createElement("div");
+      dBox.className = `ai-holding-tip${(d.guardrail_notes && d.guardrail_notes.length) ? " blocked" : ""}`;
+      const dHead = document.createElement("div");
+      dHead.className = "ai-holding-tip-head";
+      const dTitle = document.createElement("span");
+      dTitle.className = "ai-holding-tip-title";
+      const dConf = d.confidence != null ? ` · 置信${Math.round(Number(d.confidence) * 100)}%` : "";
+      const dTime = d.as_of ? ` · ${d.as_of}` : "";
+      dTitle.textContent = `🤖 AI持仓研判：${d.action_label || d.action}${dConf}${dTime}`;
+      const reBtn = document.createElement("button");
+      reBtn.type = "button";
+      reBtn.className = "ai-holding-tip-link";
+      reBtn.textContent = "重新研判";
+      reBtn.addEventListener("click", () => runSingleHoldingAiDiagnose(h, reBtn));
+      dHead.append(dTitle, reBtn);
+      dBox.appendChild(dHead);
+
+      if (d.summary) {
+        const sLine = document.createElement("div");
+        sLine.className = "ai-holding-tip-body";
+        sLine.textContent = d.summary;
+        dBox.appendChild(sLine);
+      }
+      if (d.action_plan && d.action_plan.length) {
+        const pLine = document.createElement("div");
+        pLine.className = "ai-holding-tip-body";
+        pLine.textContent = `执行建议：${d.action_plan.join("；")}`;
+        dBox.appendChild(pLine);
+      }
+      if (d.risk_warning) {
+        const wLine = document.createElement("div");
+        wLine.className = "item-sub";
+        wLine.textContent = `风险提示：${d.risk_warning}`;
+        dBox.appendChild(wLine);
+      }
+      card.appendChild(dBox);
+    }
+
+    if (h.ai_decision) {
         const d = h.ai_decision;
         aiBody.textContent = `最新 AI 投委会参考：${d.action_label || d.action}${d.t_buy_ref || d.t_sell_ref || d.t_buyback_ref ? `（买入区间 ${d.t_buy_ref || "—"} / 卖出区间 ${d.t_sell_ref || "—"}${d.t_buyback_ref ? ` · 接回目标价 ${d.t_buyback_ref}` : ""}）` : ""} · ${d.reason || ""}`;
       } else {

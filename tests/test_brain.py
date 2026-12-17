@@ -668,3 +668,166 @@ def test_strategy_templates_and_fund_7day_guardrail(tmp_path: Path):
     assert acts_sl[0]["guardrail_status"] == "adjusted"
     assert "1.5%惩罚费" in acts_sl[0]["guardrail_note"]
     bstore.close()
+
+
+def test_ai_holding_diagnose_single_and_all_with_guardrails(tmp_path: Path):
+    """POST /api/brain/holdings/{id}/diagnose and /diagnose-all work for any holding, persist, and enforce guardrails."""
+    from datetime import date, timedelta
+
+    class _StubDiagLLM:
+        def __init__(self, cfg):
+            self.config = cfg
+
+        async def complete_json(self, system_prompt: str, user_prompt: str) -> LLMResult:
+            if "组合配置与风控总监" in system_prompt:
+                data = {
+                    "overall_stance": "rebalance_needed",
+                    "overall_label": "结构偏重周期 · 建议控仓再平衡",
+                    "confidence": 0.84,
+                    "overall_summary": "A股占比超过80%且单票北方铜业集中度偏高，场外红利低波基金发挥压舱石作用。",
+                    "a_share_view": {
+                        "stance": "cautious",
+                        "label": "周期深套重仓 · 逢反弹控仓",
+                        "summary": "建行稳健持有，北方铜业单票超仓且深套，需逢反弹分批减仓降集中度。",
+                        "actions": ["北方铜业反弹分批减仓并配合底仓做T", "建设银行继续持有底仓"],
+                    },
+                    "fund_view": {
+                        "stance": "bullish",
+                        "label": "红利低波防御 · 严守7天红线",
+                        "summary": "场外红利低波基金波动率低，当前份额未满7天禁止赎回。",
+                        "actions": ["等待满7天免罚期，后续按低位定投节奏配置", "尝试日内做T（此条应被护栏过滤）"],
+                    },
+                    "rebalance_suggestions": ["A股高波标的反弹回笼资金后，逐步增配稳健宽基或红利低波基金"],
+                    "risk_warning": "单票集中度超30%上限，注意有色板块剧烈波动风险。",
+                }
+                return LLMResult(data=data, raw_text="{}", model=self.config.model, total_tokens=220, latency_ms=120)
+            # Try to suggest 'add' on overweight stock and 'sell' on <7d locked fund to verify guardrails
+            if "000737" in user_prompt:
+                data = {
+                    "action": "add",
+                    "action_label": "逢低加仓",
+                    "stance": "cautious",
+                    "confidence": 0.78,
+                    "rule_assessment": "adjust",
+                    "summary": "北方铜业已深度回撤，建议先控仓观察反弹减仓机会。",
+                    "reasons": ["单票占比过高", "52周回撤超50%"],
+                    "action_plan": ["反弹至10.8附近分批减仓25%", "严控单票仓位上限"],
+                    "risk_warning": "有色周期波动极大",
+                    "suggested_take_profit_pct": 25.0,
+                    "suggested_stop_loss_pct": 12.0,
+                }
+            elif "020603" in user_prompt:
+                data = {
+                    "action": "sell",
+                    "action_label": "清仓卖出",
+                    "stance": "neutral",
+                    "confidence": 0.72,
+                    "rule_assessment": "agree",
+                    "summary": "红利低波基金微幅回撤，属于正常波动。",
+                    "reasons": ["低波动防御资产"],
+                    "action_plan": ["满7天后继续观察定投节奏"],
+                    "risk_warning": "注意7天1.5%赎回费",
+                    "suggested_take_profit_pct": 10.0,
+                    "suggested_stop_loss_pct": 6.0,
+                }
+            else:
+                data = {
+                    "action": "hold",
+                    "action_label": "继续持有",
+                    "stance": "bullish",
+                    "confidence": 0.81,
+                    "rule_assessment": "override",
+                    "summary": "建设银行属高股息稳健资产，微幅回撤无需因价格分位恐慌。",
+                    "reasons": ["红利低波属性", "回撤幅度极小"],
+                    "action_plan": ["继续持有底仓，等待股息与趋势修复"],
+                    "risk_warning": "关注大盘风格切换",
+                    "suggested_take_profit_pct": 14.0,
+                    "suggested_stop_loss_pct": 8.0,
+                }
+            return LLMResult(data=data, raw_text="{}", model=self.config.model, total_tokens=150, latency_ms=100)
+
+    quotes = {
+        ("000737", "cn"): Quote("000737", "cn", "北方铜业", 9.86, 1.5, "CNY"),
+        ("601939", "cn"): Quote("601939", "cn", "建设银行", 12.20, 0.5, "CNY"),
+        ("020603", "fund"): Quote("020603", "fund", "易方达中证红利低波动ETF联接C", 1.11, -0.3, "CNY"),
+    }
+
+    async def _fetcher(_client, sym: str, mkt: str) -> Quote:
+        return quotes[(sym.upper(), mkt)]
+
+    async def _bars_fetcher(_client, sym: str, mkt: str, days: int = 1300) -> list[Bar]:
+        px = quotes[(sym.upper(), mkt)].price
+        return [Bar(f"2026-11-{i:02d}", px, px * 1.02, px * 0.98, px, 500000.0) for i in range(1, 25)]
+
+    cfg = Config(data_dir=tmp_path / "data_ai_diag", admin_password="", session_secret="test-secret")
+    app = create_app(cfg, fetcher=_fetcher, bars_fetcher=_bars_fetcher, llm_client_factory=_StubDiagLLM, worker=False)
+
+    with TestClient(app) as client:
+        client.post("/api/brain/config", json={
+            "llm_base_url": "https://api.deepseek.com/v1",
+            "llm_api_key": "sk-test",
+            "llm_model": "deepseek-chat",
+            "max_single_weight_pct": 30.0,
+        })
+
+        h1 = client.post("/api/holdings", json={
+            "symbol": "000737", "market": "cn", "name": "北方铜业", "shares": 2000, "avg_cost": 16.467,
+        }).json()["holding"]
+        h2 = client.post("/api/holdings", json={
+            "symbol": "601939", "market": "cn", "name": "建设银行", "shares": 400, "avg_cost": 12.058,
+        }).json()["holding"]
+        buy_2d_ago = (date.today() - timedelta(days=2)).isoformat()
+        h3 = client.post("/api/holdings", json={
+            "symbol": "020603", "market": "fund", "name": "易方达中证红利低波动ETF联接C",
+            "shares": 4000, "avg_cost": 1.13, "buy_date": buy_2d_ago,
+        }).json()["holding"]
+
+        # Refresh quotes so last_price is populated
+        assert client.post("/api/holdings/refresh").status_code == 200
+
+        # 1. Single holding diagnose works even on a profitable holding (601939 @ 12.20 vs 12.058)
+        r_single = client.post(f"/api/brain/holdings/{h2['id']}/diagnose")
+        assert r_single.status_code == 200
+        d2 = r_single.json()["diagnosis"]
+        assert d2["action"] == "hold"
+        assert d2["pnl_pct"] > 0
+        assert d2["style_label"] == "红利/低波稳健"
+
+        # 2. Batch diagnose-all runs on all 3 holdings & enforces hard guardrails
+        r_all = client.post("/api/brain/holdings/diagnose-all")
+        assert r_all.status_code == 200
+        all_data = r_all.json()
+        assert all_data["count"] == 3
+        by_sym = {d["symbol"]: d for d in all_data["diagnoses"]}
+        # Overweight 000737 'add' must be blocked to 'hold'
+        assert by_sym["000737"]["action"] == "hold"
+        assert any("超上限" in n for n in by_sym["000737"]["guardrail_notes"])
+        # <7-day locked fund 020603 'sell' must be blocked to 'hold'
+        assert by_sym["020603"]["action"] == "hold"
+        assert any("7天" in n for n in by_sym["020603"]["guardrail_notes"])
+
+        # 3. Persisted diagnoses appear automatically in /api/state (both per-holding and portfolio-level)
+        assert all_data["portfolio_diagnosis"] is not None
+        pd = all_data["portfolio_diagnosis"]
+        assert pd["overall_stance"] == "rebalance_needed"
+        assert pd["breakdown"]["a_share"]["count"] == 2
+        assert pd["breakdown"]["fund"]["count"] == 1
+        assert pd["breakdown"]["a_share"]["weight_pct"] + pd["breakdown"]["fund"]["weight_pct"] == pytest.approx(100.0, abs=0.2)
+        assert pd["a_share_view"]["label"]
+        assert pd["fund_view"]["label"]
+        # Fund intraday T guardrail must filter out the bogus intraday T suggestion
+        assert all("日内做T" not in a for a in pd["fund_view"]["actions"])
+
+        # 4. Direct portfolio diagnosis endpoint works independently
+        r_port = client.post("/api/brain/holdings/diagnose-portfolio")
+        assert r_port.status_code == 200
+        assert r_port.json()["portfolio_diagnosis"]["overall_label"] == "结构偏重周期 · 建议控仓再平衡"
+
+        st = client.get("/api/state").json()
+        state_by_id = {h["id"]: h for h in st["holdings"]}
+        assert state_by_id[h1["id"]]["ai_holding_diagnosis"] is not None
+        assert state_by_id[h2["id"]]["ai_holding_diagnosis"]["action"] == "hold"
+        assert state_by_id[h3["id"]]["ai_holding_diagnosis"]["action"] == "hold"
+        assert st["portfolio_ai_diagnosis"] is not None
+        assert st["portfolio_ai_diagnosis"]["breakdown"]["a_share"]["count"] == 2
+        assert st["portfolio_ai_diagnosis"]["breakdown"]["fund"]["count"] == 1

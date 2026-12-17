@@ -1170,3 +1170,77 @@ def test_intraday_t_combines_open_t_and_trade_history(tmp_path: Path):
         assert buyback_alerts
         assert "日内参考：" in buyback_alerts[0]["body"]
         assert dup_intraday_alerts == []
+
+
+def test_holding_strategy_fixes_trailing_stop_defensive_and_deep_trapped():
+    from market_radar.indicators import snapshot as ind_snapshot
+
+    # 1. Trailing stop must NOT fire when currently losing (e.g. peak +3.6%, now -1.64%)
+    h_bank = {
+        "symbol": "601939",
+        "market": "cn",
+        "name": "建设银行",
+        "shares": 400,
+        "avg_cost": 12.058,
+        "last_price": 11.86,
+        "cost_amount": 4823.2,
+        "pnl_pct": -1.64,
+        "peak_price": 12.49,
+        "drawdown_from_peak_pct": 5.04,
+        "take_profit_pct": 15.0,
+        "stop_loss_pct": 8.0,
+        "trailing_stop_pct": 5.0,
+    }
+    snap_bank = {"rsi14": 43.8, "ma250_dev": 18.3, "ann_vol_1y": 21.2, "max_dd_1y": -11.5, "drawdown_52w": -7.2}
+    adv_bank = advise_holding_action(h_bank, percentile=97.9, snap=snap_bank)
+    assert adv_bank["action"] == "hold"
+    assert adv_bank["push_rule"] is None
+    assert adv_bank["risk_profile"]["style"] == "defensive_dividend"
+
+    diag_bank = diagnose_losing_holding(h_bank, percentile=97.9, snap=snap_bank)
+    assert diag_bank is not None
+    assert diag_bank["verdict"] != "avoid_add"
+
+    # 2. Trailing stop DOES fire when profitable and peak gain reached arming threshold
+    h_profit = {
+        **h_bank,
+        "last_price": 13.0,
+        "pnl_pct": 7.81,
+        "peak_price": 13.8,  # +14.4% peak gain >= 5% arm
+        "drawdown_from_peak_pct": 5.8,
+    }
+    adv_profit = advise_holding_action(h_profit, percentile=90.0, snap=snap_bank)
+    assert adv_profit["action"] == "sell"
+    assert adv_profit["push_rule"] == "trailing_stop"
+
+    # 3. Deeply trapped cyclical stock crashed >50% from 52w high must not be mislabeled "偏高位被套"
+    h_copper = {
+        "symbol": "000737",
+        "market": "cn",
+        "name": "北方铜业",
+        "shares": 2000,
+        "avg_cost": 16.467,
+        "last_price": 9.86,
+        "cost_amount": 32934.0,
+        "pnl_pct": -40.12,
+        "peak_price": 16.467,
+        "drawdown_from_peak_pct": 40.12,
+        "stop_loss_pct": 8.0,
+    }
+    snap_copper = {"rsi14": 47.7, "ma250_dev": -28.7, "ann_vol_1y": 55.8, "drawdown_52w": -53.84}
+    adv_copper = advise_holding_action(h_copper, percentile=68.4, snap=snap_copper)
+    assert adv_copper["action"] == "review"
+    assert adv_copper["risk_profile"]["style"] == "high_vol"
+    diag_copper = diagnose_losing_holding(h_copper, percentile=68.4, snap=snap_copper)
+    assert diag_copper is not None
+    assert diag_copper["verdict"] == "deep_caution"
+
+    # 4. Live bar with 0 volume should not produce vol_ratio == 0.0
+    start_d = date(2026, 10, 1)
+    bars = [
+        Bar((start_d + timedelta(days=i)).isoformat(), 10.0, 10.2, 9.8, 10.0 + i * 0.05, 100000.0)
+        for i in range(35)
+    ]
+    bars.append(Bar((start_d + timedelta(days=35)).isoformat(), 10.5, 10.6, 10.4, 10.55, 0.0))
+    s = ind_snapshot(bars, close_only=False)
+    assert s["vol_ratio"] is not None and s["vol_ratio"] > 0.0

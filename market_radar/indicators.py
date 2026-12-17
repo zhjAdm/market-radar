@@ -396,6 +396,14 @@ def snapshot(bars: list, *, close_only: bool = False) -> dict:
                     ann_ret = ((win_1y[-1] / win_1y[0]) ** (1.0 / years) - 1.0) * 100.0
                     sharpe_1y = round((ann_ret - 2.0) / vol, 2)
 
+    vol_ratio_val = None
+    if not close_only and len(vols) >= 6 and any(vols[-6:]):
+        vr_series = volume_ratio(vols, 5)
+        if vols[-1] > 0:
+            vol_ratio_val = last(vr_series, 2)
+        elif len(vols) >= 7 and vols[-2] > 0 and vr_series[-2] is not None:
+            vol_ratio_val = round(vr_series[-2], 2)
+
     return {
         "date": bars[-1].date,
         "close": c,
@@ -428,6 +436,6 @@ def snapshot(bars: list, *, close_only: bool = False) -> dict:
         "sharpe_1y": sharpe_1y,
         "high_20": max(highs[-21:-1]) if len(highs) > 21 else None,
         "low_20": min(lows[-21:-1]) if len(lows) > 21 else None,
-        "vol_ratio": last(volume_ratio(vols, 5), 2) if any(vols[-6:]) else None,
+        "vol_ratio": vol_ratio_val,
         "bars": len(bars),
     }
