@@ -9,7 +9,8 @@ from market_radar import indicators
 from market_radar.app import create_app
 from market_radar.backtest import run_backtest
 from market_radar.config import Config
-from market_radar.engine import is_market_open, snapshot_line
+from market_radar.engine import RadarEngine, is_fund_nav_sync_window, is_market_open, snapshot_line
+from market_radar.store import Store
 from market_radar.providers import (
     Bar,
     EASTMONEY_BREAKER,
@@ -42,14 +43,77 @@ def test_fund_code_and_market_hours():
     with pytest.raises(ValueError):
         to_fund_code("QQQ")
 
-    # Weekday 14:40 Beijing (intraday estimate) -> open
+    # Weekday 14:40 Beijing (intraday before 15:00 cutoff) -> open
     assert is_market_open("fund", datetime(2026, 12, 1, 14, 40, tzinfo=TZ_BJ))
-    # Weekday 21:00 Beijing (evening official NAV publish) -> open
-    assert is_market_open("fund", datetime(2026, 12, 1, 21, 0, tzinfo=TZ_BJ))
-    # Weekday 17:00 Beijing -> closed
+    # Weekday 15:05 Beijing (past 15:00 order cutoff) -> closed for trade alerts
+    assert not is_market_open("fund", datetime(2026, 12, 1, 15, 5, tzinfo=TZ_BJ))
+    # Weekday 08:58 Beijing (pre-open) -> closed
+    assert not is_market_open("fund", datetime(2026, 12, 1, 8, 58, tzinfo=TZ_BJ))
+    # Weekday 21:00 Beijing (evening official NAV publish) -> closed for trade alerts, open for silent NAV sync
+    assert not is_market_open("fund", datetime(2026, 12, 1, 21, 0, tzinfo=TZ_BJ))
+    assert is_fund_nav_sync_window(datetime(2026, 12, 1, 21, 0, tzinfo=TZ_BJ))
+    # Weekday 17:00 Beijing -> closed for both
     assert not is_market_open("fund", datetime(2026, 12, 1, 17, 0, tzinfo=TZ_BJ))
-    # China National Day -> closed (shares CN holiday calendar)
+    assert not is_fund_nav_sync_window(datetime(2026, 12, 1, 17, 0, tzinfo=TZ_BJ))
+    # China National Day -> closed for both (shares CN holiday calendar)
     assert not is_market_open("fund", datetime(2026, 10, 1, 14, 40, tzinfo=TZ_BJ))
+    assert not is_fund_nav_sync_window(datetime(2026, 10, 1, 21, 0, tzinfo=TZ_BJ))
+
+
+@pytest.mark.asyncio
+async def test_fund_evening_window_silently_syncs_nav_without_pushing_alerts(tmp_path):
+    async def _fake_fetcher(_client, symbol: str, market: str) -> Quote:
+        return Quote(
+            symbol=symbol,
+            market=market,
+            name="广发纳斯达克100ETF联接人民币(QDII)C",
+            price=2.40,
+            change_pct=3.5,
+            currency="CNY",
+            date="2026-12-10",
+        )
+
+    async def _fake_bars(_client, _symbol: str, _market: str, _days: int = 1250):
+        return _make_bars([2.0 + i * 0.01 for i in range(30)])
+
+    cfg = Config(data_dir=tmp_path / "fund_evening_sync", admin_password="", session_secret="test-secret")
+    store = Store(cfg.data_dir / "radar.db")
+    async with httpx.AsyncClient() as http_client:
+        engine = RadarEngine(store, cfg, http_client, fetcher=_fake_fetcher, bars_fetcher=_fake_bars)
+
+        # Create a fund holding that would trigger take_profit (+20% >= +10%) if alerts were enabled
+        h = store.create_holding(
+            {
+                "symbol": "006479",
+                "market": "fund",
+                "name": "广发纳斯达克100ETF联接人民币(QDII)C",
+                "shares": 1000,
+                "avg_cost": 2.00,
+                "buy_date": "2026-10-01",
+                "take_profit_pct": 10.0,
+            },
+            user_id=1,
+        )
+
+        # 1. Evening 21:00 CST -> silently updates NAV to 2.40, triggers 0 alerts
+        res_eve = await engine.run_cycle(force=False, now_dt=datetime(2026, 12, 10, 21, 0, tzinfo=TZ_BJ))
+        assert res_eve["checked"] == 1
+        assert res_eve["triggered"] == 0
+        updated_eve = store.get_holding(h["id"], user_id=1)
+        assert updated_eve["last_price"] == 2.40
+        assert store.list_history(user_id=1) == []
+
+        # 2. Morning 08:58 CST -> skipped completely (neither sync nor alert)
+        res_pre = await engine.run_cycle(force=False, now_dt=datetime(2026, 12, 11, 8, 58, tzinfo=TZ_BJ))
+        assert res_pre["checked"] == 0
+        assert res_pre["triggered"] == 0
+
+        # 3. Intraday 14:30 CST -> evaluates and triggers take_profit alert before 15:00 cutoff
+        res_day = await engine.run_cycle(force=False, now_dt=datetime(2026, 12, 11, 14, 30, tzinfo=TZ_BJ))
+        assert res_day["checked"] == 1
+        assert res_day["triggered"] >= 1
+        assert any(e["kind"] == "持仓止盈" for e in store.list_history(user_id=1))
+    store.close()
 
 
 @pytest.mark.asyncio
