@@ -972,8 +972,11 @@ def test_open_half_t_trade_target_alert_and_close(tmp_path: Path):
             vwap=12.25,
         )
 
+    import httpx
+
     cfg = Config(data_dir=tmp_path / "data_open_t", admin_password="", session_secret="test-secret")
-    app = create_app(cfg, fetcher=_fake_fetcher, worker=False)
+    offline_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(503)))
+    app = create_app(cfg, http_client=offline_client, fetcher=_fake_fetcher, worker=False)
     with TestClient(app) as client:
         h = client.post(
             "/api/holdings",
